@@ -44,10 +44,28 @@ pub fn compute_layout(n: usize, spec: GridSpec) -> Layout {
     (0..n).collect::<Vec<_>>().chunks(cols).map(<[usize]>::to_vec).collect()
 }
 
-/// Rows of the cells the grid shows for `n` terminals: the terminals plus,
-/// while there is room, one more slot (index `n`) for the "+" cell.
-pub fn slots(n: usize, spec: GridSpec) -> Layout {
-    compute_layout(if spec.is_full(n) { n } else { n + 1 }, spec)
+/// Where the "+" of a grid with room left goes: where the next terminal would.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlusSlot {
+    /// No terminals: the whole grid.
+    Whole,
+    /// After the last terminal of this row (the last one), which has room.
+    EndOfRow(usize),
+    /// Below the rows, which are all full.
+    NewRow,
+}
+
+/// Slot of the "+" for `n` terminals; `None` when the grid is full.
+pub fn plus_slot(n: usize, spec: GridSpec) -> Option<PlusSlot> {
+    if spec.is_full(n) {
+        return None;
+    }
+    let cols = spec.max_cols.max(1);
+    Some(match n {
+        0 => PlusSlot::Whole,
+        n if n.is_multiple_of(cols) => PlusSlot::NewRow,
+        n => PlusSlot::EndOfRow(n / cols),
+    })
 }
 
 /// Row/column position of `index` within a layout.
@@ -143,14 +161,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slots_add_the_plus_cell_until_full() {
+    fn plus_goes_where_the_next_terminal_would_until_full() {
         let spec = GridSpec::new(3, 2);
-        assert_eq!(slots(0, spec), vec![vec![0]]);
-        assert_eq!(slots(1, spec), vec![vec![0, 1]]);
-        assert_eq!(slots(3, spec), vec![vec![0, 1, 2], vec![3]]);
-        assert_eq!(slots(5, spec), vec![vec![0, 1, 2], vec![3, 4, 5]]);
-        assert_eq!(slots(6, spec), compute_layout(6, spec));
-        assert_eq!(slots(1, GridSpec::new(1, 1)), vec![vec![0]]);
+        assert_eq!(plus_slot(0, spec), Some(PlusSlot::Whole));
+        assert_eq!(plus_slot(1, spec), Some(PlusSlot::EndOfRow(0)));
+        assert_eq!(plus_slot(2, spec), Some(PlusSlot::EndOfRow(0)));
+        assert_eq!(plus_slot(3, spec), Some(PlusSlot::NewRow));
+        assert_eq!(plus_slot(5, spec), Some(PlusSlot::EndOfRow(1)));
+        assert_eq!(plus_slot(6, spec), None);
+        assert_eq!(plus_slot(7, spec), None);
+        assert_eq!(plus_slot(1, GridSpec::new(1, 1)), None);
+        assert_eq!(plus_slot(1, GridSpec::new(1, 2)), Some(PlusSlot::NewRow));
     }
 
     fn rows(n: usize, c: usize, r: usize) -> Vec<usize> {

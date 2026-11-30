@@ -82,9 +82,9 @@ scripts/bundle.sh          # app bundle at target/release/bundle/gridterm.app
 ## Getting started
 
 On first launch gridterm asks for a folder for the first terminal (cancel to start
-with an empty grid). While the grid has room, the next empty cell shows a **+**:
-click it, press ⌘T or use the sidebar button to open another terminal in a folder
-you pick. ⇧⌘T opens it directly in your home folder.
+with an empty grid). While the grid has room, a thin strip with a **+** marks
+where the next terminal goes: click it, press ⌘T or use the sidebar button to open
+another terminal in a folder you pick. ⇧⌘T opens it directly in your home folder.
 
 Shrinking the grid in *Settings* never closes terminals silently: the ones that would
 no longer fit are listed (those with running jobs in red) and only closed if you

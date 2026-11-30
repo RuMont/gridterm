@@ -9,7 +9,7 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use layout::{compute_layout, slots, Direction, GridSpec, GridWeights};
+use layout::{compute_layout, plus_slot, Direction, GridSpec, GridWeights, PlusSlot};
 use terminal::{TerminalSettings, TerminalView, TerminalViewEvent};
 
 use crate::actions::*;
@@ -50,6 +50,8 @@ pub(crate) const TOAST_GAP: f32 = 6.0;
 
 /// Thickness of grid separators (also the gap between cells).
 const SEPARATOR: f32 = 4.0;
+/// Thickness of the "+" strip next to the terminals.
+const PLUS_STRIP: f32 = 32.0;
 /// Smallest size a grid cell can be dragged to.
 const MIN_CELL_PX: f32 = 120.0;
 
@@ -383,7 +385,7 @@ impl Workspace {
                 c.show(visible, cx);
             });
         }
-        let layout = slots(self.terminals.len(), self.grid_spec());
+        let layout = compute_layout(self.terminals.len(), self.grid_spec());
         let weights = GridWeights {
             rows: session.row_weights,
             cols: session.col_weights,
@@ -2195,11 +2197,12 @@ impl Workspace {
                     .into_any_element();
             }
         }
-        let layout = slots(n, self.grid_spec());
+        let layout = compute_layout(n, self.grid_spec());
+        let plus = plus_slot(n, self.grid_spec());
         if !self.weights.matches(&layout) {
             self.weights = GridWeights::equal(&layout);
         }
-        if !layout.iter().flatten().any(|&i| i == n) {
+        if plus.is_none() {
             self.plus_bounds.set(None);
         }
         let bounds = self.grid_bounds.clone();
@@ -2229,49 +2232,67 @@ impl Workspace {
                     d.style().flex_grow = Some(w);
                     d
                 };
-                if i == n {
-                    row_el = row_el.child(grow(self.render_plus_cell(cx).flex_basis(px(0.))));
-                } else {
-                    let doomed = doomed_from.is_some_and(|from| i >= from);
-                    row_el = row_el.child(
-                        cell(&self.cells[i], doomed)
-                            .id(("grid-cell", i))
-                            .flex_basis(px(0.))
-                            .map(grow),
-                    );
-                }
+                let doomed = doomed_from.is_some_and(|from| i >= from);
+                row_el = row_el.child(
+                    cell(&self.cells[i], doomed)
+                        .id(("grid-cell", i))
+                        .flex_basis(px(0.))
+                        .map(grow),
+                );
                 if c + 1 < n_cols {
                     row_el = row_el.child(self.render_separator(Some(r), c, cx));
                 }
+            }
+            let end_of_row = PlusSlot::EndOfRow(r);
+            if plus == Some(end_of_row) {
+                row_el = row_el.child(self.render_plus_cell(end_of_row, cx));
             }
             grid = grid.child(row_el);
             if r + 1 < n_rows {
                 grid = grid.child(self.render_separator(None, r, cx));
             }
         }
+        if let Some(slot @ (PlusSlot::Whole | PlusSlot::NewRow)) = plus {
+            grid = grid.child(self.render_plus_cell(slot, cx));
+        }
         grid.into_any_element()
     }
 
-    /// Empty slot after the last terminal: click (or ⌘T) to pick a folder
-    /// and open a terminal there.
-    fn render_plus_cell(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Pixels the "+" takes from the cells of `row`, or from the rows (`None`).
+    fn plus_space(&self, row: Option<usize>) -> f32 {
+        let taken = match plus_slot(self.terminals.len(), self.grid_spec()) {
+            Some(PlusSlot::EndOfRow(r)) => row == Some(r),
+            Some(PlusSlot::NewRow) => row.is_none(),
+            Some(PlusSlot::Whole) | None => false,
+        };
+        if taken {
+            PLUS_STRIP + SEPARATOR
+        } else {
+            0.0
+        }
+    }
+
+    /// Where the next terminal goes: click (or ⌘T) to pick a folder and open
+    /// a terminal there. A thin strip, unless there are no terminals.
+    fn render_plus_cell(&self, slot: PlusSlot, cx: &mut Context<Self>) -> Stateful<Div> {
         let bounds = self.plus_bounds.clone();
         let waiting = self.picker_pending;
         div()
             .id("plus-cell")
             .relative()
             .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
+            .map(|d| match slot {
+                PlusSlot::Whole => d.flex_col().flex_1().min_w_0().min_h_0().size_full(),
+                PlusSlot::EndOfRow(_) => d.flex_none().w(px(PLUS_STRIP)).h_full().ml(px(SEPARATOR)),
+                PlusSlot::NewRow => d.flex_none().h(px(PLUS_STRIP)).w_full().mt(px(SEPARATOR)),
+            })
             .items_center()
             .justify_center()
             .gap_2()
             .border_1()
             .border_color(rgb(theme::surface0()))
-            .text_color(rgb(theme::overlay0()))
+            // The vertical strip has no room for the "Choose a folder…" text.
+            .text_color(rgb(if waiting { theme::accent() } else { theme::overlay0() }))
             .cursor_pointer()
             .hover(|s| s.border_color(rgb(theme::accent())).text_color(rgb(theme::accent())))
             .tooltip(|window, cx| {
@@ -2286,8 +2307,10 @@ impl Workspace {
                     .absolute()
                     .inset_0(),
             )
-            .child(Icon::new(IconName::Plus).size(px(28.)))
-            .when(waiting, |d| d.child(div().text_xs().child("Choose a folder…")))
+            .child(Icon::new(IconName::Plus).size(px(if slot == PlusSlot::Whole { 28. } else { 16. })))
+            .when(waiting && !matches!(slot, PlusSlot::EndOfRow(_)), |d| {
+                d.child(div().text_xs().child("Choose a folder…"))
+            })
     }
 
     /// Confirmation for a grid reduction that closes terminals.
@@ -2514,8 +2537,8 @@ impl Workspace {
                 self.weights.rows.len(),
             ),
         };
-        // Usable length: minus padding (2 × 4 px) and the separators.
-        let usable = total - 8.0 - SEPARATOR * count.saturating_sub(1) as f32;
+        // Usable length: minus padding (2 × 4 px), the separators and the "+".
+        let usable = total - 8.0 - SEPARATOR * count.saturating_sub(1) as f32 - self.plus_space(drag.row);
         let delta = pos - drag.last;
         match drag.row {
             Some(r) => layout::drag_boundary(&mut self.weights.cols[r], drag.boundary, delta, usable, MIN_CELL_PX),
