@@ -827,6 +827,11 @@ impl Workspace {
         self.request_terminal(window, cx);
     }
 
+    /// ⇧⌘T: opens a terminal in the home folder, without the folder picker.
+    fn new_terminal_home(&mut self, _: &NewTerminalHome, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_terminal_in(None, window, cx);
+    }
+
     /// Shows the "grid full" notice and returns true when there is no room.
     fn reject_if_full(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let spec = self.grid_spec();
@@ -2567,6 +2572,7 @@ impl Render for Workspace {
             .text_color(rgb(theme::text()))
             .font_family("Helvetica Neue")
             .on_action(cx.listener(Self::new_terminal))
+            .on_action(cx.listener(Self::new_terminal_home))
             .on_action(cx.listener(Self::close_terminal))
             .on_action(cx.listener(Self::toggle_zoom))
             .on_action(cx.listener(Self::show_terminal_tab))

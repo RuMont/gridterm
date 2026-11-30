@@ -3803,6 +3803,7 @@ async fn main_phase(r: &mut Runner<'_>, fx: &Fixture) {
     case!(r, "U4", "Todos los atajos del plan están registrados", {
         let expected: Vec<(&str, Box<dyn Action>)> = vec![
             ("cmd-t", Box::new(NewTerminal)),
+            ("cmd-shift-t", Box::new(NewTerminalHome)),
             ("cmd-w", Box::new(CloseTerminal)),
             ("cmd-shift-enter", Box::new(ToggleZoom)),
             ("cmd-b", Box::new(ToggleSidebar)),
@@ -3835,7 +3836,7 @@ async fn main_phase(r: &mut Runner<'_>, fx: &Fixture) {
                 .collect()
         });
         ensure!(missing.is_empty(), "missing bindings: {missing:?}");
-        Ok("15 atajos".into())
+        Ok("16 atajos".into())
     });
 
     case!(
@@ -7224,6 +7225,48 @@ async fn grid_cases(r: &mut Runner<'_>, fx: &Fixture) {
             Ok("1 selector; al responder se abre la terminal".into())
         }
     );
+
+    case!(r, "A7b", "⇧⌘T abre en la carpeta personal sin selector", {
+        r.set_count(1, Path::new("/tmp")).await;
+        let before = requests(r);
+        r.key("cmd-shift-t");
+        // macOS may report the process' folder with symlinks resolved.
+        let want = Path::new(&std::env::var("HOME").unwrap_or_default())
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        let d = want.clone();
+        let ok = r
+            .wait_until(4000, move |ws, cx| {
+                ws.terminals.len() == 2
+                    && ws.terminals[1]
+                        .read(cx)
+                        .cwd()
+                        .and_then(|c| c.canonicalize().ok())
+                        .as_ref()
+                        == Some(&d)
+            })
+            .await;
+        ensure!(requests(r) == before, "⇧⌘T asked for a folder");
+        ensure!(
+            ok.is_some(),
+            "n={} cwd={:?}",
+            r.n_terms(),
+            r.read(|ws, cx| ws.terminals.get(1).and_then(|t| t.read(cx).cwd().cloned()))
+        );
+        ensure!(r.active() == Some(1), "active {:?}", r.active());
+        // With a full grid it only tells the user.
+        r.set_count(6, &home).await;
+        let notices = r.notices().len();
+        r.key("cmd-shift-t");
+        r.sleep(200).await;
+        ensure!(r.n_terms() == 6, "n = {}", r.n_terms());
+        let last = r.notices().last().cloned();
+        ensure!(
+            r.notices().len() > notices && last.as_ref().is_some_and(|(m, _)| m.contains("Grid full")),
+            "notice {last:?}"
+        );
+        Ok(format!("T2 en {}; grid lleno: aviso", want.display()))
+    });
 
     case!(r, "A8", "Celda «+»: sin esquinas redondeadas, hover en acento", {
         r.set_count(1, &home).await;
