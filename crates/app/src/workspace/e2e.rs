@@ -3342,6 +3342,151 @@ async fn main_phase(r: &mut Runner<'_>, fx: &Fixture) {
 
     case!(
         r,
+        "GH6",
+        "Ventana del historial: «Uncommitted Changes» (staged y changes) sobre los commits, plegable; clic derecho en un archivo → «Open file» en la celda; secciones del panel plegables",
+        {
+            let git = |args: &[&str]| {
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            };
+            write(&repo.join("uc-staged.rs"), "fn staged() {}\n");
+            write(&repo.join("uc-changed.rs"), "fn changed() { let s = \"x\"; }\n");
+            ensure!(git(&["add", "uc-staged.rs"]), "cannot stage");
+            let listed = |ws: &Workspace, cx: &App| {
+                ws.git.read(cx).status.as_ref().is_some_and(|s| {
+                    s.staged.iter().any(|c| c.path == Path::new("uc-staged.rs"))
+                        && s.unstaged.iter().any(|c| c.path == Path::new("uc-changed.rs"))
+                })
+            };
+            let result: Result<String, String> = async {
+                r.wait_until(5000, listed).await.ok_or("changes not listed")?;
+                // The panel: folding Changes hides its files, unfolding brings them back.
+                let before = r.read(|ws, cx| ws.git.read(cx).change_rows());
+                r.with(|ws, _, cx| ws.git.update(cx, |g, cx| g.toggle_section(false, cx)));
+                let folded = r.read(|ws, cx| ws.git.read(cx).change_rows());
+                r.with(|ws, _, cx| ws.git.update(cx, |g, cx| g.toggle_section(false, cx)));
+                let unfolded = r.read(|ws, cx| ws.git.read(cx).change_rows());
+                ensure!(
+                    folded < before && unfolded == before,
+                    "Changes fold: {before} → {folded} → {unfolded} rows"
+                );
+                // An open diff follows edits to a file that was already changed
+                // (its status stays the same).
+                let change = r
+                    .read(|ws, cx| {
+                        let s = ws.git.read(cx).status.as_ref()?;
+                        s.unstaged.iter().find(|c| c.path == Path::new("uc-changed.rs")).cloned()
+                    })
+                    .ok_or("uc-changed.rs not listed")?;
+                r.with(move |ws, _, cx| ws.git.update(cx, |g, cx| g.toggle_expand(&change, false, cx)));
+                let diff_has = |text: &'static str| {
+                    move |ws: &Workspace, cx: &App| {
+                        ws.git.read(cx).expanded.as_ref().is_some_and(|e| {
+                            e.highlights.is_some()
+                                && e.diff
+                                    .as_ref()
+                                    .is_some_and(|d| d.hunks.iter().flat_map(|h| &h.lines).any(|l| l.text.contains(text)))
+                        })
+                    }
+                };
+                r.wait_until(3000, diff_has("changed()"))
+                    .await
+                    .ok_or("diff not loaded")?;
+                write(&repo.join("uc-changed.rs"), "fn changed() { let s = \"x\"; }\nfn edited() {}\n");
+                r.wait_until(5000, diff_has("edited()"))
+                    .await
+                    .ok_or("the open diff did not follow the edit")?;
+                r.with(|ws, _, cx| ws.git.update(cx, crate::panels::git::GitPanel::open_history));
+                r.wait_until(2000, |ws, _| ws.history_open)
+                    .await
+                    .ok_or("history window did not open")?;
+                r.next_frame().await;
+                r.next_frame().await;
+                let (header, files, first_commit) = r.read(|ws, cx| {
+                    let g = ws.git.read(cx);
+                    let first_commit = g
+                        .graph_bounds
+                        .borrow()
+                        .values()
+                        .map(|b| f32::from(b.origin.y))
+                        .min_by(f32::total_cmp);
+                    (g.uncommitted_bounds.get(), g.change_row_bounds.borrow().len(), first_commit)
+                });
+                r.shot("GH6-uncommitted");
+                ensure!(header.size.height > px(0.), "no «Uncommitted Changes» header painted");
+                ensure!(files >= 2, "{files} changed files painted in the window");
+                let first_commit = first_commit.ok_or("no commits painted under the changes")?;
+                ensure!(
+                    f32::from(header.origin.y) < first_commit,
+                    "header at {:?}, first commit at {first_commit:?}",
+                    header.origin.y
+                );
+                // Folding the block hides its files.
+                r.with(|ws, _, cx| ws.git.update(cx, crate::panels::git::GitPanel::toggle_uncommitted));
+                r.next_frame().await;
+                r.next_frame().await;
+                let hidden = r.read(|ws, cx| ws.git.read(cx).change_row_bounds.borrow().len());
+                r.with(|ws, _, cx| ws.git.update(cx, crate::panels::git::GitPanel::toggle_uncommitted));
+                r.next_frame().await;
+                r.next_frame().await;
+                ensure!(hidden == 0, "{hidden} files painted with the block folded");
+                // Right-click on the changed file → «Open file».
+                let at = r
+                    .read(|ws, cx| {
+                        let g = ws.git.read(cx);
+                        let row = g.change_row_of(Path::new("uc-changed.rs"), false)?;
+                        g.change_row_bounds.borrow().get(&row).map(Bounds::center)
+                    })
+                    .ok_or("uc-changed.rs row not painted")?;
+                r.mouse(PlatformInput::MouseMove(MouseMoveEvent {
+                    position: at,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }));
+                r.mouse(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Right,
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }));
+                r.mouse(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Right,
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }));
+                r.sleep(200).await;
+                r.shot("GH6-change-menu");
+                r.key("down");
+                r.key("enter");
+                let target = repo.join("uc-changed.rs");
+                let cell = r.active().ok_or("no active cell")?;
+                let t = target.clone();
+                r.wait_until(3000, move |ws, cx| !ws.history_open && viewer_loaded(ws, cx, cell, &t))
+                    .await
+                    .ok_or_else(|| format!("{} not opened in cell {cell}", target.display()))?;
+                Ok(format!("{files} archivos sobre los commits; plegable; uc-changed.rs abierto"))
+            }
+            .await;
+            if r.read(|ws, _| ws.history_open) {
+                r.key("escape");
+            }
+            r.close_all_tabs();
+            r.key("cmd-1");
+            git(&["reset", "-q", "--", "uc-staged.rs"]);
+            let _ = std::fs::remove_file(repo.join("uc-staged.rs"));
+            let _ = std::fs::remove_file(repo.join("uc-changed.rs"));
+            r.wait_until(5000, move |ws, cx| !listed(ws, cx)).await;
+            result
+        }
+    );
+
+    case!(
+        r,
         "GG1",
         "Marcas de git junto a los números de línea: añadidas, modificadas y borradas; desaparecen al hacer commit",
         {
