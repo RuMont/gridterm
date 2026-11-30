@@ -2831,6 +2831,65 @@ async fn main_phase(r: &mut Runner<'_>, fx: &Fixture) {
 
     case!(
         r,
+        "GT2",
+        "Clic en el nombre de la rama: abre su página en el remoto (tooltip «Open in remote»)",
+        {
+            let out = |args: &[&str]| {
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            };
+            let original = out(&["remote", "get-url", "origin"]).ok_or("no origin remote")?;
+            let branch = r.read(|ws, cx| ws.git.read(cx).branch_label()).ok_or("no branch")?;
+            let log = std::env::var_os("GRIDTERM_OPEN_LOG")
+                .map(PathBuf::from)
+                .ok_or("GRIDTERM_OPEN_LOG not set (run through scripts/e2e.sh)")?;
+            let before = std::fs::read_to_string(&log).unwrap_or_default();
+            out(&["remote", "set-url", "origin", "git@github.com:e2e/repo.git"]).ok_or("cannot set the url")?;
+            let result: Result<String, String> = async {
+                // The remote's config is not watched: the next refresh reads it.
+                r.with(|ws, _, cx| ws.git.update(cx, crate::panels::git::GitPanel::refresh));
+                let expected = format!("https://github.com/e2e/repo/tree/{branch}");
+                let e = expected.clone();
+                r.wait_until(5000, move |ws, cx| {
+                    ws.git.read(cx).remote_url.as_deref() == Some(e.as_str())
+                })
+                .await
+                .ok_or_else(|| {
+                    format!(
+                        "remote url {:?}, expected {expected}",
+                        r.read(|ws, cx| ws.git.read(cx).remote_url.clone())
+                    )
+                })?;
+                r.next_frame().await;
+                r.next_frame().await;
+                let at = r.read(|ws, cx| ws.git.read(cx).branch_bounds.get()).center();
+                r.mouse(PlatformInput::MouseMove(MouseMoveEvent {
+                    position: at,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }));
+                r.click_at(at, 1, Modifiers::default());
+                r.sleep(200).await;
+                let opened = std::fs::read_to_string(&log).unwrap_or_default();
+                let new = opened.strip_prefix(before.as_str()).unwrap_or(&opened);
+                ensure!(new.contains(&expected), "opened: {new:?}, expected {expected}");
+                Ok(expected)
+            }
+            .await;
+            out(&["remote", "set-url", "origin", &original]);
+            r.with(|ws, _, cx| ws.git.update(cx, crate::panels::git::GitPanel::refresh));
+            r.wait_until(5000, |ws, cx| ws.git.read(cx).remote_url.is_none()).await;
+            result
+        }
+    );
+
+    case!(
+        r,
         "GH1",
         "Historial en ventana flotante: ruta, celda y posición en el grid; Esc la cierra",
         {

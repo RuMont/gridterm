@@ -179,6 +179,11 @@ pub struct GitPanel {
     pub(crate) status: Option<RepoStatus>,
     pub(crate) log: Vec<CommitInfo>,
     pub(crate) can_undo: bool,
+    /// Page of the branch (or the repository) on the remote's website:
+    /// the branch name in the toolbar opens it.
+    pub(crate) remote_url: Option<String>,
+    /// Painted branch name in the toolbar (e2e).
+    pub(crate) branch_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub(crate) busy: Option<&'static str>,
     pub(crate) progress: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
@@ -266,6 +271,8 @@ impl GitPanel {
             status: None,
             log: Vec::new(),
             can_undo: false,
+            remote_url: None,
+            branch_bounds: Default::default(),
             busy: None,
             progress: None,
             cancel: None,
@@ -320,6 +327,7 @@ impl GitPanel {
         self.log.clear();
         self.rows.clear();
         self.can_undo = false;
+        self.remote_url = None;
         self.error = None;
         self.confirm_revert = None;
         self.confirm_push = None;
@@ -599,15 +607,20 @@ impl GitPanel {
             let log = repo.log(limit);
             let started = std::time::Instant::now();
             let graph = log.as_ref().map_or_default(|l| git_client::graph::layout(l));
+            let remote_url = repo.remote_web_url().unwrap_or_else(|e| {
+                log::warn!("remote web page: {e:#}");
+                None
+            });
             (
                 repo.status(),
                 log,
                 (graph, started.elapsed()),
                 repo.can_undo_last_commit(),
+                remote_url,
             )
         });
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
-            let (status, log, (graph, graph_time), can_undo) = work.await;
+            let (status, log, (graph, graph_time), can_undo, remote_url) = work.await;
             let _ = this.update(cx, |p, cx| {
                 p.refresh_task = None;
                 let mut changed = false;
@@ -634,6 +647,10 @@ impl GitPanel {
                     p.graph = graph;
                     p.graph_time = graph_time;
                     changed = true;
+                }
+                if remote_url != p.remote_url {
+                    p.remote_url = remote_url;
+                    cx.notify();
                 }
                 let can_undo = can_undo.unwrap_or(false);
                 if can_undo != p.can_undo {
@@ -1059,8 +1076,16 @@ impl GitPanel {
                 Some(remote) => remote.to_string(),
                 None => up,
             });
-        let full_branch: SharedString = branch.clone().into();
+        // With a remote on the web, the name opens the branch's page there;
+        // without one its tooltip gives the full (maybe cut) name.
+        let tooltip: SharedString = if self.remote_url.is_some() {
+            "Open in remote".into()
+        } else {
+            branch.clone().into()
+        };
+        let remote_url = self.remote_url.clone();
         let sb = self.sync_bounds.clone();
+        let bb = self.branch_bounds.clone();
         // Long names are cut with "…" (full name in the tooltip); the counters
         // always stay in the panel.
         div()
@@ -1086,9 +1111,16 @@ impl GitPanel {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
+                    .relative()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(branch)
-                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(full_branch.clone()).build(w, cx)),
+                    .child(canvas(move |b, _, _| bb.set(b), |_, _, _, _| {}).absolute().inset_0())
+                    .when_some(remote_url, |el, url| {
+                        el.cursor_pointer()
+                            .hover(gpui_kit::Styled::underline)
+                            .on_click(move |_, _, _| terminal::view::open_url(&url))
+                    })
+                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx)),
             )
             .when_some(upstream, |el, up| {
                 // The upstream gives way first.
