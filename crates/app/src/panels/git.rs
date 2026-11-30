@@ -154,6 +154,8 @@ enum Row {
         title: &'static str,
         count: usize,
         staged: bool,
+        /// Its files are listed (a click on the header folds them).
+        open: bool,
     },
     File {
         change: FileChange,
@@ -179,12 +181,27 @@ pub struct GitPanel {
     pub(crate) status: Option<RepoStatus>,
     pub(crate) log: Vec<CommitInfo>,
     pub(crate) can_undo: bool,
+    /// Page of the branch (or the repository) on the remote's website:
+    /// the branch name in the toolbar opens it.
+    pub(crate) remote_url: Option<String>,
+    /// Painted branch name in the toolbar (e2e).
+    pub(crate) branch_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub(crate) busy: Option<&'static str>,
     pub(crate) progress: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
     error: Option<String>,
     pub(crate) message: Entity<TextareaState>,
     show_history: bool,
+    /// The Staged and Changes sections list their files.
+    pub(crate) staged_open: bool,
+    pub(crate) unstaged_open: bool,
+    /// The history window's "Uncommitted Changes" block is unfolded.
+    pub(crate) uncommitted_open: bool,
+    changes_scroll: UniformListScrollHandle,
+    /// Painted file rows of the Staged/Changes sections, by row, and the
+    /// window's "Uncommitted Changes" header (e2e).
+    pub(crate) change_row_bounds: std::rc::Rc<std::cell::RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    pub(crate) uncommitted_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub(crate) confirm_revert: Option<CommitInfo>,
     pub(crate) confirm_push: Option<(String, String)>,
     rows: Vec<Row>,
@@ -266,12 +283,20 @@ impl GitPanel {
             status: None,
             log: Vec::new(),
             can_undo: false,
+            remote_url: None,
+            branch_bounds: Default::default(),
             busy: None,
             progress: None,
             cancel: None,
             error: None,
             message,
             show_history: true,
+            staged_open: true,
+            unstaged_open: true,
+            uncommitted_open: true,
+            changes_scroll: UniformListScrollHandle::new(),
+            change_row_bounds: Default::default(),
+            uncommitted_bounds: Default::default(),
             confirm_revert: None,
             confirm_push: None,
             rows: Vec::new(),
@@ -320,6 +345,7 @@ impl GitPanel {
         self.log.clear();
         self.rows.clear();
         self.can_undo = false;
+        self.remote_url = None;
         self.error = None;
         self.confirm_revert = None;
         self.confirm_push = None;
@@ -599,15 +625,20 @@ impl GitPanel {
             let log = repo.log(limit);
             let started = std::time::Instant::now();
             let graph = log.as_ref().map_or_default(|l| git_client::graph::layout(l));
+            let remote_url = repo.remote_web_url().unwrap_or_else(|e| {
+                log::warn!("remote web page: {e:#}");
+                None
+            });
             (
                 repo.status(),
                 log,
                 (graph, started.elapsed()),
                 repo.can_undo_last_commit(),
+                remote_url,
             )
         });
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
-            let (status, log, (graph, graph_time), can_undo) = work.await;
+            let (status, log, (graph, graph_time), can_undo, remote_url) = work.await;
             let _ = this.update(cx, |p, cx| {
                 p.refresh_task = None;
                 let mut changed = false;
@@ -635,6 +666,10 @@ impl GitPanel {
                     p.graph_time = graph_time;
                     changed = true;
                 }
+                if remote_url != p.remote_url {
+                    p.remote_url = remote_url;
+                    cx.notify();
+                }
                 let can_undo = can_undo.unwrap_or(false);
                 if can_undo != p.can_undo {
                     p.can_undo = can_undo;
@@ -648,11 +683,13 @@ impl GitPanel {
                             p.expanded = None;
                         }
                     }
-                    if p.expanded.is_some() {
-                        p.load_diff(cx);
-                    }
                     p.rebuild_rows();
                     cx.notify();
+                }
+                // Even with the same status: editing a file that was already
+                // modified changes its diff but not its status.
+                if p.expanded.is_some() {
+                    p.load_diff(cx);
                 }
                 if std::mem::take(&mut p.refresh_pending) {
                     p.refresh(cx);
@@ -664,12 +701,19 @@ impl GitPanel {
     fn rebuild_rows(&mut self) {
         let mut rows = Vec::new();
         if let Some(status) = &self.status {
-            for (title, changes, staged) in [("Staged", &status.staged, true), ("Changes", &status.unstaged, false)] {
+            for (title, changes, staged, open) in [
+                ("Staged", &status.staged, true, self.staged_open),
+                ("Changes", &status.unstaged, false, self.unstaged_open),
+            ] {
                 rows.push(Row::Section {
                     title,
                     count: changes.len(),
                     staged,
+                    open,
                 });
+                if !open {
+                    continue;
+                }
                 for c in changes.iter().take(MAX_FILE_ROWS) {
                     rows.push(Row::File {
                         change: c.clone(),
@@ -842,6 +886,8 @@ impl GitPanel {
                     return;
                 };
                 match result {
+                    // The same diff: the selected lines stay selected.
+                    Ok((d, _)) if exp.error.is_none() && exp.diff.as_ref() == Some(&d) => return,
                     Ok((d, highlights)) => {
                         exp.diff = Some(d);
                         exp.highlights = highlights;
@@ -1038,6 +1084,42 @@ impl GitPanel {
         cx.notify();
     }
 
+    /// Folds or unfolds the Staged (`staged`) or Changes section.
+    pub(crate) fn toggle_section(&mut self, staged: bool, cx: &mut Context<Self>) {
+        let open = if staged {
+            &mut self.staged_open
+        } else {
+            &mut self.unstaged_open
+        };
+        *open = !*open;
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// Folds or unfolds the history window's "Uncommitted Changes" block.
+    pub(crate) fn toggle_uncommitted(&mut self, cx: &mut Context<Self>) {
+        self.uncommitted_open = !self.uncommitted_open;
+        cx.notify();
+    }
+
+    /// Row of the file `path` in the Staged (`staged`) or Changes section
+    /// (e2e: its painted bounds are in `change_row_bounds`).
+    #[cfg(feature = "e2e")]
+    pub(crate) fn change_row_of(&self, path: &std::path::Path, staged: bool) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|r| matches!(r, Row::File { change, staged: s } if change.path == path && *s == staged))
+    }
+
+    /// Rows of the Staged and Changes sections: the list's rows before the
+    /// history (the window lists only these above its commits).
+    pub(crate) fn change_rows(&self) -> usize {
+        self.rows
+            .iter()
+            .position(|r| matches!(r, Row::HistoryHeader))
+            .unwrap_or(self.rows.len())
+    }
+
     // ---- rendering -------------------------------------------------------------
 
     fn render_toolbar(&self, status: &RepoStatus) -> impl IntoElement {
@@ -1059,8 +1141,16 @@ impl GitPanel {
                 Some(remote) => remote.to_string(),
                 None => up,
             });
-        let full_branch: SharedString = branch.clone().into();
+        // With a remote on the web, the name opens the branch's page there;
+        // without one its tooltip gives the full (maybe cut) name.
+        let tooltip: SharedString = if self.remote_url.is_some() {
+            "Open in remote".into()
+        } else {
+            branch.clone().into()
+        };
+        let remote_url = self.remote_url.clone();
         let sb = self.sync_bounds.clone();
+        let bb = self.branch_bounds.clone();
         // Long names are cut with "…" (full name in the tooltip); the counters
         // always stay in the panel.
         div()
@@ -1086,9 +1176,16 @@ impl GitPanel {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
+                    .relative()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(branch)
-                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(full_branch.clone()).build(w, cx)),
+                    .child(canvas(move |b, _, _| bb.set(b), |_, _, _, _| {}).absolute().inset_0())
+                    .when_some(remote_url, |el, url| {
+                        el.cursor_pointer()
+                            .hover(gpui_kit::Styled::underline)
+                            .on_click(move |_, _, _| terminal::view::open_url(&url))
+                    })
+                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx)),
             )
             .when_some(upstream, |el, up| {
                 // The upstream gives way first.
@@ -1183,20 +1280,28 @@ impl GitPanel {
             .child(canvas(move |b, _, _| ab.set(b), |_, _, _, _| {}).absolute().inset_0())
     }
 
-    fn render_commit_box(&self, status: &RepoStatus, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Commit message and the Commit | ▾ split button: stacked in the panel,
+    /// side by side in the floating window (`wide`).
+    fn render_commit_box(&self, status: &RepoStatus, wide: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let can_commit = !status.staged.is_empty() && self.busy.is_none();
         let staged = status.staged.len();
         div()
             .flex()
-            .flex_col()
+            .when(wide, |el| el.flex_row().items_start())
+            .when(!wide, gpui_kit::Styled::flex_col)
             .gap_2()
             .px_2()
             .pb_2()
-            .child(Textarea::new(&self.message).h(px(72.)))
+            .child(
+                Textarea::new(&self.message)
+                    .h(px(if wide { 56. } else { 72. }))
+                    .when(wide, gpui_kit::Styled::flex_1),
+            )
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .when(wide, |el| el.flex_none().w(px(COMMIT_BOX_W)))
                     // A split button: Commit | ▾.
                     .gap(px(1.))
                     .child(
@@ -1319,10 +1424,25 @@ impl GitPanel {
                 .text_xs()
         };
         match self.rows[ix].clone() {
-            Row::Section { title, count, staged } => {
+            Row::Section {
+                title,
+                count,
+                staged,
+                open,
+            } => {
                 let all_id: &'static str = if staged { "unstage-all" } else { "stage-all" };
                 row_base(("git-section", ix).into())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_section(staged, cx)))
                     .child(section_header(title, Some(count)).px_0())
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(12.)),
+                    )
                     .child(div().flex_1())
                     .when(count > 0, |el| {
                         el.child(icon_button(
@@ -1359,7 +1479,10 @@ impl GitPanel {
                     .as_ref()
                     .is_some_and(|e| e.path == change.path && e.staged == staged);
                 let toggle_change = change.clone();
+                let menu = self.change_menu(&change, staged, cx);
+                let probe = self.change_row_bounds.clone();
                 row_base(("git-file", ix).into())
+                    .relative()
                     .group(group.clone())
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(theme::surface0())))
@@ -1422,6 +1545,17 @@ impl GitPanel {
                             .build(w, cx)
                         }),
                     )
+                    .child(
+                        canvas(
+                            move |b, _, _| {
+                                probe.borrow_mut().insert(ix, b);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .context_menu(menu)
                     .into_any_element()
             }
             Row::DiffInfo(text) => row_base(("git-diff-info", ix).into())
@@ -1489,6 +1623,15 @@ impl GitPanel {
                     LineKind::Context => (" ", theme::subtext(), None),
                 };
                 let num = |n: Option<u32>| n.map_or_default(|n| n.to_string());
+                // The line in the file: a removed line opens where its hunk lands.
+                let at = l.new_lineno.or_else(|| {
+                    exp.diff
+                        .as_ref()
+                        .and_then(|d| d.hunks.get(hunk))
+                        .map(|h| h.new_start.max(1))
+                });
+                let path = self.repo.as_ref().map(|r| r.root().join(&exp.path));
+                let menu = file_menu(cx.weak_entity(), path, at, true);
                 row_base(("git-diff-line", ix).into())
                     .gap_1()
                     .pl(px(20.))
@@ -1522,6 +1665,7 @@ impl GitPanel {
                     )
                     .child(div().w(px(10.)).flex_none().text_color(rgb(fg)).child(sign))
                     .child(diff_text(l, exp.highlights.as_deref(), fg, cx))
+                    .context_menu(menu)
                     .into_any_element()
             }
             Row::More(n) => row_base(("git-more", ix).into())
@@ -1752,13 +1896,14 @@ impl GitPanel {
 }
 
 impl Render for GitPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.rendered_history_rows = 0;
         self.rendered_diff_rows.set(0);
         self.revert_buttons.borrow_mut().clear();
         self.graph_bounds.borrow_mut().clear();
         self.chip_bounds.borrow_mut().clear();
         self.file_header_bounds.borrow_mut().clear();
+        self.change_row_bounds.borrow_mut().clear();
         if self.repo.is_none() {
             return div()
                 .flex()
@@ -1778,7 +1923,9 @@ impl Render for GitPanel {
                 .into_any_element();
         };
         if self.history_window {
-            return self.render_expanded(cx).into_any_element();
+            // The changes list takes at most this much of the window.
+            let max_changes = window.viewport_size().height * MAX_CHANGES_SHARE;
+            return self.render_expanded(&status, max_changes, cx).into_any_element();
         }
         let pb = self.panel_bounds.clone();
         div()
@@ -1790,7 +1937,7 @@ impl Render for GitPanel {
             .min_h_0()
             .child(canvas(move |b, _, _| pb.set(b), |_, _, _, _| {}).absolute().inset_0())
             .child(self.render_toolbar(&status))
-            .child(self.render_commit_box(&status, cx))
+            .child(self.render_commit_box(&status, false, cx))
             .child(self.render_banners(cx))
             .child(
                 uniform_list(
@@ -1813,8 +1960,14 @@ impl Render for GitPanel {
 }
 
 impl GitPanel {
-    /// The history alone, wide: the body of the workspace's floating window.
-    fn render_expanded(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The body of the workspace's floating window: the uncommitted changes
+    /// (folding) above the history, wide.
+    fn render_expanded(
+        &mut self,
+        status: &RepoStatus,
+        max_changes: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .id("git-history-full")
             .flex()
@@ -1823,6 +1976,7 @@ impl GitPanel {
             .min_h_0()
             .pt_2()
             .child(self.render_banners(cx))
+            .child(self.render_uncommitted(status, max_changes, cx))
             // Column titles, with the rows' widths.
             .child(
                 div()
@@ -1888,6 +2042,95 @@ impl GitPanel {
                         )
                     })
                     .into_any_element()
+            })
+    }
+}
+
+impl GitPanel {
+    /// The window's "Uncommitted Changes" block: a header that folds it,
+    /// then the commit box and the Staged and Changes sections (the panel's
+    /// rows, with the same actions), at most `max_height` tall.
+    fn render_uncommitted(&self, status: &RepoStatus, max_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.uncommitted_open;
+        let (staged, unstaged) = (status.staged.len(), status.unstaged.len());
+        let summary = match (staged, unstaged) {
+            (0, 0) => "working tree clean".to_string(),
+            (s, 0) => format!("{s} staged"),
+            (0, u) => format!("{u} changed"),
+            (s, u) => format!("{s} staged · {u} changed"),
+        };
+        let rows = self.change_rows();
+        let height = px(rows as f32 * theme::ROW_HEIGHT).min(max_height);
+        let probe = self.uncommitted_bounds.clone();
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .border_b_1()
+            .border_color(rgb(theme::surface0()))
+            .child(
+                div()
+                    .id("uncommitted-header")
+                    .relative()
+                    .h(px(theme::ROW_HEIGHT))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .text_xs()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme::surface0())))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_uncommitted(cx)))
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(12.))
+                        .flex_none()
+                        .text_color(rgb(theme::overlay0())),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::text()))
+                            .child("Uncommitted Changes"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(rgb(if staged + unstaged > 0 {
+                                theme::peach()
+                            } else {
+                                theme::overlay0()
+                            }))
+                            .child(summary),
+                    )
+                    .child(
+                        canvas(move |b, _, _| probe.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
+                    ),
+            )
+            .when(open, |el| {
+                el.child(div().pt_1().child(self.render_commit_box(status, true, cx)))
+                    .child(
+                        uniform_list(
+                            "git-uncommitted-rows",
+                            rows,
+                            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                                range.map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(&self.changes_scroll)
+                        .h(height),
+                    )
             })
     }
 }
@@ -2071,7 +2314,7 @@ impl GitPanel {
                         .and_then(|d| d.files.get(f)?.diff.hunks.get(h))
                         .map(|h| h.new_start.max(1))
                 });
-                let menu = self.file_menu(f, at, true, cx);
+                let menu = self.commit_file_menu(f, at, true, cx);
                 band(("history-line", ix).into())
                     .gap_1()
                     .font_family("Menlo")
@@ -2136,7 +2379,7 @@ impl GitPanel {
         };
         // Right-click: open today's file where the commit's first change is.
         let first_change = file.diff.hunks.first().map(|h| h.new_start.max(1));
-        let menu = self.file_menu(f, first_change, false, cx);
+        let menu = self.commit_file_menu(f, first_change, false, cx);
         div()
             .id(id)
             .w_full()
@@ -2200,16 +2443,14 @@ impl GitPanel {
     }
 
     /// Context menu of file `f` of the unfolded commit (its header, or one
-    /// of its diff lines with `on_line`): open the file as it is today (at
-    /// `line`), reveal it in the explorer, copy its path.
-    fn file_menu(
+    /// of its diff lines with `on_line`): see [`file_menu`].
+    fn commit_file_menu(
         &self,
         f: usize,
         line: Option<u32>,
         on_line: bool,
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-        let panel = cx.weak_entity();
         let path = self
             .commit_details
             .as_ref()
@@ -2217,47 +2458,91 @@ impl GitPanel {
             .and_then(|d| d.files.get(f))
             .zip(self.repo.as_ref())
             .map(|(file, repo)| repo.root().join(&file.diff.path));
-        move |menu, _, _| {
-            let Some(path) = path.clone() else { return menu };
-            // A later commit may have removed or renamed it.
-            let exists = path.is_file();
-            let emit = |event: PanelEvent| {
-                let panel = panel.clone();
-                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    let _ = panel.update(cx, |_, cx| cx.emit(event.clone()));
-                }
-            };
-            let open_label = match (on_line, line) {
-                (true, Some(n)) => format!("Open at line {n}"),
-                _ => "Open file".to_string(),
-            };
-            let copy = path.display().to_string();
-            let copied = panel.clone();
-            menu.item(
-                PopupMenuItem::new(open_label)
-                    .icon(IconName::File)
-                    .disabled(!exists)
-                    .on_click(emit(PanelEvent::OpenFile {
-                        path: path.clone(),
-                        line,
-                        preview: false,
-                    })),
-            )
-            .item(
-                PopupMenuItem::new("Reveal in Explorer")
-                    .icon(IconName::FolderTree)
-                    .disabled(!exists)
-                    .on_click(emit(PanelEvent::RevealInExplorer(path))),
-            )
-            .item(
-                PopupMenuItem::new("Copy path")
-                    .icon(IconName::Copy)
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                        let _ = copied.update(cx, |_, cx| cx.emit(PanelEvent::info("Path copied")));
+        file_menu(cx.weak_entity(), path, line, on_line)
+    }
+
+    /// Context menu of a staged or changed file: open it in the cell (at
+    /// its first change when its diff is open), reveal, copy its path, and
+    /// stage or unstage it.
+    fn change_menu(
+        &self,
+        change: &FileChange,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let path = self.repo.as_ref().map(|r| r.root().join(&change.path));
+        let first_change = self
+            .expanded
+            .as_ref()
+            .filter(|e| e.path == change.path && e.staged == staged)
+            .and_then(|e| e.diff.as_ref()?.hunks.first())
+            .map(|h| h.new_start.max(1));
+        let items = file_menu(cx.weak_entity(), path, first_change, false);
+        let panel = cx.weak_entity();
+        let change = change.clone();
+        move |menu, window, cx| {
+            let panel = panel.clone();
+            let change = change.clone();
+            items(menu, window, cx).separator().item(
+                PopupMenuItem::new(if staged { "Unstage file" } else { "Stage file" })
+                    .icon(if staged { IconName::Minus } else { IconName::Plus })
+                    .on_click(move |_, w, cx| {
+                        let _ = panel.update(cx, |p, cx| p.toggle_file(change.clone(), staged, w, cx));
                     }),
             )
         }
+    }
+}
+
+/// Context menu of a file of the repository at `path`: open it in the
+/// active cell (at `line`; "Open at line N" when `on_line`), reveal it in
+/// the explorer, copy its path.
+fn file_menu(
+    panel: WeakEntity<GitPanel>,
+    path: Option<PathBuf>,
+    line: Option<u32>,
+    on_line: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        let Some(path) = path.clone() else { return menu };
+        // Deleted, or removed or renamed by a later commit.
+        let exists = path.is_file();
+        let emit = |event: PanelEvent| {
+            let panel = panel.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                let _ = panel.update(cx, |_, cx| cx.emit(event.clone()));
+            }
+        };
+        let open_label = match (on_line, line) {
+            (true, Some(n)) => format!("Open at line {n}"),
+            _ => "Open file".to_string(),
+        };
+        let copy = path.display().to_string();
+        let copied = panel.clone();
+        menu.item(
+            PopupMenuItem::new(open_label)
+                .icon(IconName::File)
+                .disabled(!exists)
+                .on_click(emit(PanelEvent::OpenFile {
+                    path: path.clone(),
+                    line,
+                    preview: false,
+                })),
+        )
+        .item(
+            PopupMenuItem::new("Reveal in Explorer")
+                .icon(IconName::FolderTree)
+                .disabled(!exists)
+                .on_click(emit(PanelEvent::RevealInExplorer(path))),
+        )
+        .item(
+            PopupMenuItem::new("Copy path")
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                    let _ = copied.update(cx, |_, cx| cx.emit(PanelEvent::info("Path copied")));
+                }),
+        )
     }
 }
 
@@ -2277,6 +2562,11 @@ fn diff_text(line: &git_client::DiffLine, highlights: Option<&DiffHighlights>, f
 
 /// Columns of the floating history window.
 const AUTHOR_W: f32 = 180.0;
+/// The Commit | ▾ button beside the message in the floating window.
+const COMMIT_BOX_W: f32 = 180.0;
+/// Share of the window the uncommitted changes take at most (the history
+/// gets the rest).
+const MAX_CHANGES_SHARE: f32 = 0.4;
 const DATE_W: f32 = 96.0;
 /// The revert button (an `icon_button`).
 const REVERT_W: f32 = 22.0;

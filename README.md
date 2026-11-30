@@ -84,7 +84,7 @@ scripts/bundle.sh          # app bundle at target/release/bundle/gridterm.app
 On first launch gridterm asks for a folder for the first terminal (cancel to start
 with an empty grid). While the grid has room, the next empty cell shows a **+**:
 click it, press ⌘T or use the sidebar button to open another terminal in a folder
-you pick.
+you pick. ⇧⌘T opens it directly in your home folder.
 
 Shrinking the grid in *Settings* never closes terminals silently: the ones that would
 no longer fit are listed (those with running jobs in red) and only closed if you
@@ -128,6 +128,7 @@ active cell.
 | Shortcut | Action |
 |---|---|
 | ⌘T | New terminal (if there is room), in a folder picked in Finder |
+| ⇧⌘T | New terminal (if there is room) in your home folder, without picking one |
 | ⌘W | Close the visible file tab; on the terminal tab, close the terminal and its files |
 | ⌘⇧] / ⌘⇧[ | Next / previous tab of the active cell |
 | Esc | In a file: back to the terminal tab. In the sidebar: back to the active terminal |

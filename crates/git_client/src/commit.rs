@@ -116,7 +116,7 @@ impl GitRepo {
         let web_url = crate::repo::default_remote(&repo)?
             .filter(|_| on_remote)
             .and_then(|name| repo.find_remote(&name).ok()?.url().ok().map(str::to_owned))
-            .and_then(|url| commit_web_url(&url, sha));
+            .and_then(|url| crate::web::commit_web_url(&url, sha));
         let committer = commit.committer();
         let details = CommitDetails {
             sha: commit.id().to_string(),
@@ -148,76 +148,4 @@ fn on_remote(repo: &git2::Repository, oid: Oid) -> Result<bool> {
         }
     }
     Ok(false)
-}
-
-/// Web page of commit `sha` for remote `url`
-/// (`git@host:owner/repo.git`, `ssh://git@host:22/owner/repo`,
-/// `https://user@host/owner/repo.git`). `None` for local paths.
-pub fn commit_web_url(url: &str, sha: &str) -> Option<String> {
-    let url = url.trim().trim_end_matches('/');
-    let url = url.strip_suffix(".git").unwrap_or(url);
-    let (host, path) = if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
-        let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
-        rest.split_once('/')?
-    } else if let Some(rest) = url.strip_prefix("ssh://").or_else(|| url.strip_prefix("git://")) {
-        let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
-        let (host, path) = rest.split_once('/')?;
-        (host.split(':').next()?, path)
-    } else if let Some((user_host, path)) = url.split_once(':').filter(|(h, _)| !h.contains('/')) {
-        // scp-like: git@github.com:owner/repo
-        (user_host.rsplit_once('@').map_or(user_host, |(_, h)| h), path)
-    } else {
-        return None;
-    };
-    if host.is_empty() || path.is_empty() {
-        return None;
-    }
-    // Azure DevOps over ssh: ssh.dev.azure.com:v3/org/project/repo.
-    if host == "ssh.dev.azure.com" {
-        let mut parts = path.trim_start_matches("v3/").splitn(3, '/');
-        let (org, project, repo) = (parts.next()?, parts.next()?, parts.next()?);
-        return Some(format!(
-            "https://dev.azure.com/{org}/{project}/_git/{repo}/commit/{sha}"
-        ));
-    }
-    let base = format!("https://{host}/{path}");
-    Some(if host.contains("gitlab") {
-        format!("{base}/-/commit/{sha}")
-    } else if host.contains("bitbucket") {
-        format!("{base}/commits/{sha}")
-    } else {
-        format!("{base}/commit/{sha}")
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::commit_web_url;
-
-    #[test]
-    fn web_urls_of_common_remotes() {
-        let sha = "abc123";
-        assert_eq!(
-            commit_web_url("git@github.com:me/proj.git", sha).as_deref(),
-            Some("https://github.com/me/proj/commit/abc123")
-        );
-        assert_eq!(
-            commit_web_url("https://github.com/me/proj", sha).as_deref(),
-            Some("https://github.com/me/proj/commit/abc123")
-        );
-        assert_eq!(
-            commit_web_url("https://user:tok@gitlab.example.com/grp/sub/proj.git", sha).as_deref(),
-            Some("https://gitlab.example.com/grp/sub/proj/-/commit/abc123")
-        );
-        assert_eq!(
-            commit_web_url("ssh://git@bitbucket.org:22/team/proj.git", sha).as_deref(),
-            Some("https://bitbucket.org/team/proj/commits/abc123")
-        );
-        assert_eq!(
-            commit_web_url("git@ssh.dev.azure.com:v3/org/proj/repo", sha).as_deref(),
-            Some("https://dev.azure.com/org/proj/_git/repo/commit/abc123")
-        );
-        assert_eq!(commit_web_url("/srv/git/proj.git", sha), None);
-        assert_eq!(commit_web_url("../remote.git", sha), None);
-    }
 }
