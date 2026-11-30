@@ -665,11 +665,13 @@ impl GitPanel {
                             p.expanded = None;
                         }
                     }
-                    if p.expanded.is_some() {
-                        p.load_diff(cx);
-                    }
                     p.rebuild_rows();
                     cx.notify();
+                }
+                // Even with the same status: editing a file that was already
+                // modified changes its diff but not its status.
+                if p.expanded.is_some() {
+                    p.load_diff(cx);
                 }
                 if std::mem::take(&mut p.refresh_pending) {
                     p.refresh(cx);
@@ -859,6 +861,8 @@ impl GitPanel {
                     return;
                 };
                 match result {
+                    // The same diff: the selected lines stay selected.
+                    Ok((d, _)) if exp.error.is_none() && exp.diff.as_ref() == Some(&d) => return,
                     Ok((d, highlights)) => {
                         exp.diff = Some(d);
                         exp.highlights = highlights;
