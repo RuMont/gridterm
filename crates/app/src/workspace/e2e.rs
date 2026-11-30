@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
-use super::{Panel, Workspace, MIN_CELL_PX, SEPARATOR, TOAST_GAP};
+use super::{Panel, Workspace, MIN_CELL_PX, PLUS_STRIP, SEPARATOR, TOAST_GAP};
 use crate::actions::*;
 
 // ---------------------------------------------------------------- fixture --
@@ -4779,7 +4779,7 @@ async fn pending_cases(r: &mut Runner<'_>, fx: &Fixture) {
             let b = ws.grid_bounds.get();
             let w = &ws.weights.cols[0];
             let sum: f32 = w.iter().sum();
-            let usable = f32::from(b.size.width) - 8.0 - SEPARATOR * (w.len() - 1) as f32;
+            let usable = f32::from(b.size.width) - 8.0 - SEPARATOR * (w.len() - 1) as f32 - ws.plus_space(Some(0));
             let x = f32::from(b.origin.x) + 4.0 + usable * w[0] / sum + SEPARATOR / 2.0;
             let y = f32::from(b.origin.y) + f32::from(b.size.height) / 2.0;
             (x, y, usable)
@@ -4825,7 +4825,6 @@ async fn pending_cases(r: &mut Runner<'_>, fx: &Fixture) {
             ensure!(r.row_lens() == vec![2], "layout {:?}", r.row_lens());
             let cols0 = r.read(|ws, cx| ws.terminals[0].read(cx).grid_size().0);
             let (x, y, usable) = sep_x(r);
-            // The row may also hold the "+" cell: measure within the T1|T2 pair.
             let w0 = r.read(|ws, _| ws.weights.cols[0].clone());
             let pair_px = usable * (w0[0] + w0[1]) / w0.iter().sum::<f32>();
             drag(r, point(px(x), px(y)), point(px(x + 120.0), px(y)), 1);
@@ -4850,7 +4849,7 @@ async fn pending_cases(r: &mut Runner<'_>, fx: &Fixture) {
 
     case!(r, "R3", "Hay un tamaño mínimo por celda", {
         let (x, y, usable) = sep_x(r);
-        // Right edge of T2 (the "+" cell may follow it in the row).
+        // Right edge of T2 (the "+" strip may follow it in the row).
         let right_edge = r.read(move |ws, _| {
             let w = &ws.weights.cols[0];
             let sum: f32 = w.iter().sum();
@@ -4943,7 +4942,7 @@ async fn pending_cases(r: &mut Runner<'_>, fx: &Fixture) {
             let b = ws.grid_bounds.get();
             let w = &ws.weights.rows;
             let sum: f32 = w.iter().sum();
-            let usable = f32::from(b.size.height) - 8.0 - SEPARATOR;
+            let usable = f32::from(b.size.height) - 8.0 - SEPARATOR - ws.plus_space(None);
             (
                 f32::from(b.origin.y) + 4.0 + usable * w[0] / sum + SEPARATOR / 2.0,
                 f32::from(b.origin.x) + f32::from(b.size.width) / 2.0,
@@ -7072,30 +7071,39 @@ async fn grid_cases(r: &mut Runner<'_>, fx: &Fixture) {
     case!(
         r,
         "A1",
-        "Con hueco hay una celda «+» en la siguiente posición (3×2: n = 1, 3, 5)",
+        "Con hueco hay una franja «+» en la siguiente posición (3×2: n = 1–5)",
         {
             let mut seen = Vec::new();
-            for k in [1usize, 3, 5] {
+            for k in 1usize..=5 {
                 r.set_count(k, &home).await;
                 let plus = r.plus().ok_or_else(|| format!("n={k}: no + cell painted"))?;
-                let slots = r.read(|ws, _| layout::slots(ws.terminals.len(), ws.grid_spec()));
-                let pos = layout::position_of(&slots, k);
+                let slot = r.read(|ws, _| layout::plus_slot(ws.terminals.len(), ws.grid_spec()));
+                r.shot(&format!("A1-plus-{k}"));
                 let last = r.cell_bounds(k - 1);
                 let first = r.cell_bounds(0);
-                let ok = match k {
+                let (thickness, ok) = match k {
                     // Right of the last terminal, same row.
-                    1 | 5 => {
-                        plus.origin.x > last.origin.x + last.size.width - px(1.)
+                    1 | 2 | 4 | 5 => {
+                        let ok = plus.origin.x > last.origin.x + last.size.width - px(1.)
                             && (plus.origin.y - last.origin.y).abs() < px(2.)
+                            && (plus.size.height - last.size.height).abs() < px(2.);
+                        (plus.size.width, ok)
                     }
                     // Start of the second row, below the first terminal.
                     _ => {
-                        plus.origin.y > first.origin.y + first.size.height - px(1.)
-                            && (plus.origin.x - first.origin.x).abs() < px(2.)
+                        let ok = plus.origin.y > first.origin.y + first.size.height - px(1.)
+                            && (plus.origin.x - first.origin.x).abs() < px(2.);
+                        (plus.size.height, ok)
                     }
                 };
-                ensure!(ok, "n={k}: + at {plus:?}, last cell {last:?}, slot {pos:?}");
-                seen.push(format!("n={k}→{pos:?}"));
+                ensure!(ok, "n={k}: + at {plus:?}, last cell {last:?}, slot {slot:?}");
+                // The canvas measures the padding box: add the 1 px borders.
+                let thickness = thickness + px(2.);
+                ensure!(
+                    (thickness - px(PLUS_STRIP)).abs() < px(1.),
+                    "n={k}: + is {thickness:?} thick, expected {PLUS_STRIP}"
+                );
+                seen.push(format!("n={k}→{slot:?}"));
             }
             Ok(seen.join(", "))
         }
