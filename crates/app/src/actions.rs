@@ -8,6 +8,7 @@ gpui_kit::actions!(
     [
         Quit,
         NewTerminal,
+        NewTerminalHome,
         CloseTerminal,
         ToggleZoom,
         ToggleSidebar,
@@ -73,6 +74,14 @@ const V: Option<&str> = Some(crate::viewer::VIEWER_CONTEXT);
 /// Every rebindable command, in the order the editor lists them.
 pub static COMMANDS: &[Command] = &[
     cmd!("new_terminal", "General", "New terminal", None, ["cmd-t"], NewTerminal),
+    cmd!(
+        "new_terminal_home",
+        "General",
+        "New terminal in the home folder",
+        None,
+        ["cmd-shift-t"],
+        NewTerminalHome
+    ),
     cmd!(
         "close_terminal",
         "General",
