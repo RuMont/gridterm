@@ -925,3 +925,37 @@ fn log_includes_all_branches_with_refs() {
     // e2e Y4, with fixed dates, cover lanes).
     assert!(g.rows.iter().all(|r| r.lane < g.max_lanes));
 }
+
+#[test]
+fn remote_web_url_follows_the_tracked_branch() {
+    // No remote, or one that is a local path: no web page.
+    assert_eq!(Fixture::new().repo.remote_web_url().unwrap(), None);
+    let fx = Fixture::with_origin();
+    fx.commit_file("a.txt", "a\n", "first");
+    fx.git(&["push", "-q", "-u", "origin", "main"]);
+    assert_eq!(fx.repo.remote_web_url().unwrap(), None);
+
+    fx.git(&["remote", "set-url", "origin", "git@github.com:me/proj.git"]);
+    assert_eq!(
+        fx.repo.remote_web_url().unwrap().as_deref(),
+        Some("https://github.com/me/proj/tree/main")
+    );
+    // A branch that tracks nothing: the repository's page.
+    fx.git(&["checkout", "-q", "-b", "feature/x"]);
+    assert_eq!(
+        fx.repo.remote_web_url().unwrap().as_deref(),
+        Some("https://github.com/me/proj")
+    );
+    // Tracking a branch of another name: that branch's page.
+    fx.git(&["branch", "-q", "--set-upstream-to", "origin/main"]);
+    assert_eq!(
+        fx.repo.remote_web_url().unwrap().as_deref(),
+        Some("https://github.com/me/proj/tree/main")
+    );
+    // Detached HEAD: the repository's page.
+    fx.git(&["checkout", "-q", "--detach"]);
+    assert_eq!(
+        fx.repo.remote_web_url().unwrap().as_deref(),
+        Some("https://github.com/me/proj")
+    );
+}
