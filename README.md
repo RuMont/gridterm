@@ -173,6 +173,8 @@ on a folder of the path, so `event` lists `ui/event_handler.rs` before
 **Explorer:** a click previews a file (an italic tab the next click replaces), a
 double-click opens a pinned tab. Space previews, ↩ opens, ⌥↩ inserts the path into
 the terminal. Clicking a content-search result opens the file at that line.
+Right-click a file or folder for its actions: open, `cd` there, insert or copy its
+path, or reveal it in Finder.
 
 ## Coding agents
 

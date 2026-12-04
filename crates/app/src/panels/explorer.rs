@@ -14,6 +14,7 @@ use futures::StreamExt;
 use git_client::ChangeKind;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -669,11 +670,10 @@ impl ExplorerPanel {
         };
         let path = entry.path.clone();
         let is_dir = entry.is_dir;
-        let group: SharedString = format!("tree-row-{ix}").into();
-        let (p1, p2, p3) = (path.clone(), path.clone(), path.clone());
+        let menu = row_menu(cx.weak_entity(), path.clone(), is_dir);
+        let menu_path = path.clone();
         div()
             .id(("tree-row", ix))
-            .group(group.clone())
             .w_full()
             .flex()
             .flex_row()
@@ -696,6 +696,15 @@ impl ExplorerPanel {
                 }
                 cx.notify();
             }))
+            // The row the menu acts on shows as selected.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    this.selected = Some(menu_path.clone());
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .w(px(12.))
@@ -736,51 +745,7 @@ impl ExplorerPanel {
                         .child(kind.letter().to_string()),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .invisible()
-                    .group_hover(group, gpui_kit::Styled::visible)
-                    .child(
-                        icon_button(
-                            ("insert", ix),
-                            IconName::SquareTerminal,
-                            cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(PanelEvent::InsertPath(p1.clone()))),
-                        )
-                        .tooltip(|w, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new("Insert path in terminal").build(w, cx)
-                        }),
-                    )
-                    .when(is_dir, |el| {
-                        el.child(
-                            icon_button(
-                                ("cd", ix),
-                                IconName::CornerDownRight,
-                                cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(PanelEvent::Cd(p2.clone()))),
-                            )
-                            .tooltip(|w, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new("cd here in terminal").build(w, cx)
-                            }),
-                        )
-                    })
-                    .child(
-                        icon_button(
-                            ("copy", ix),
-                            IconName::Copy,
-                            cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(p3.display().to_string()));
-                            }),
-                        )
-                        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Copy path").build(w, cx)),
-                    )
-                    .child({
-                        let p4 = entry.path.clone();
-                        icon_button(("finder", ix), IconName::ExternalLink, move |_, _, _| {
-                            reveal_in_finder(&p4);
-                        })
-                        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Reveal in Finder").build(w, cx))
-                    }),
-            )
+            .context_menu(menu)
             .into_any_element()
     }
 
@@ -1055,5 +1020,61 @@ impl Render for ExplorerPanel {
                     .child(self.render_tree(cx))
                     .into_any_element()
             })
+    }
+}
+
+/// Context menu of a tree row: everything that can be done with the file or
+/// folder at `path`.
+fn row_menu(
+    panel: WeakEntity<ExplorerPanel>,
+    path: PathBuf,
+    is_dir: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        let emit = |event: PanelEvent| {
+            let panel = panel.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                // The panel is gone with its window: nothing to act on.
+                let _ = panel.update(cx, |_, cx| cx.emit(event.clone()));
+            }
+        };
+        let menu = if is_dir {
+            menu.item(
+                PopupMenuItem::new("cd here in terminal")
+                    .icon(IconName::CornerDownRight)
+                    .on_click(emit(PanelEvent::Cd(path.clone()))),
+            )
+        } else {
+            menu.item(
+                PopupMenuItem::new("Open file")
+                    .icon(IconName::File)
+                    .on_click(emit(PanelEvent::OpenFile {
+                        path: path.clone(),
+                        line: None,
+                        preview: false,
+                    })),
+            )
+        };
+        let copy = path.display().to_string();
+        let copied = emit(PanelEvent::info("Path copied"));
+        let finder = path.clone();
+        menu.item(
+            PopupMenuItem::new("Insert path in terminal")
+                .icon(IconName::SquareTerminal)
+                .on_click(emit(PanelEvent::InsertPath(path.clone()))),
+        )
+        .item(
+            PopupMenuItem::new("Copy path")
+                .icon(IconName::Copy)
+                .on_click(move |e, w, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                    copied(e, w, cx);
+                }),
+        )
+        .item(
+            PopupMenuItem::new("Reveal in Finder")
+                .icon(IconName::ExternalLink)
+                .on_click(move |_, _, _| reveal_in_finder(&finder)),
+        )
     }
 }
