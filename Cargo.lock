@@ -2047,6 +2047,7 @@ dependencies = [
  "log",
  "notify 9.0.0",
  "nucleo",
+ "objc2-foundation 0.3.2",
  "parking_lot",
  "tempfile",
  "unicode-segmentation",

@@ -33,6 +33,9 @@ pub enum PanelEvent {
     ConfigChanged(config::Config),
     /// Open the keyboard shortcuts editor.
     OpenKeymap,
+    /// Move this file or folder to the Trash (after the warning, unless it
+    /// is turned off in Settings).
+    Delete(PathBuf),
 }
 
 impl PanelEvent {

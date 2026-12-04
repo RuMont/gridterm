@@ -12,7 +12,22 @@ pub struct Config {
     pub ui: UiConfig,
     pub git: GitConfig,
     pub search: SearchConfig,
+    pub explorer: ExplorerConfig,
     pub agents: AgentsConfig,
+}
+
+/// File explorer behaviour.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExplorerConfig {
+    /// Ask before moving a file or folder to the Trash.
+    pub confirm_delete: bool,
+}
+
+impl Default for ExplorerConfig {
+    fn default() -> Self {
+        Self { confirm_delete: true }
+    }
 }
 
 /// Integrations for coding agents running in the terminals.
@@ -281,6 +296,14 @@ mod tests {
         let cfg = Config::parse("[search]\nmax_content_results = 3\n").unwrap();
         assert_eq!(cfg.search.max_content_results, 3);
         assert_eq!(Config::default().search.max_content_results, 2_000);
+    }
+
+    #[test]
+    fn delete_warning_is_on_unless_disabled() {
+        assert!(Config::default().explorer.confirm_delete);
+        assert!(Config::parse("[grid]\nmax_cols = 4\n").unwrap().explorer.confirm_delete);
+        let cfg = Config::parse("[explorer]\nconfirm_delete = false\n").unwrap();
+        assert!(!cfg.explorer.confirm_delete);
     }
 
     #[test]
