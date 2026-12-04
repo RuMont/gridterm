@@ -204,6 +204,8 @@ pub struct GitPanel {
     pub(crate) uncommitted_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub(crate) confirm_revert: Option<CommitInfo>,
     pub(crate) confirm_push: Option<(String, String)>,
+    /// Changed file whose working-tree changes are about to be thrown away.
+    pub(crate) confirm_discard: Option<FileChange>,
     rows: Vec<Row>,
     pub(crate) list_scroll: UniformListScrollHandle,
     /// The history is shown in the workspace's floating window: the panel
@@ -299,6 +301,7 @@ impl GitPanel {
             uncommitted_bounds: Default::default(),
             confirm_revert: None,
             confirm_push: None,
+            confirm_discard: None,
             rows: Vec::new(),
             list_scroll: UniformListScrollHandle::new(),
             history_window: false,
@@ -349,6 +352,7 @@ impl GitPanel {
         self.error = None;
         self.confirm_revert = None;
         self.confirm_push = None;
+        self.confirm_discard = None;
         self.expanded = None;
         self.open_commit = None;
         self.commit_details = None;
@@ -778,6 +782,7 @@ impl GitPanel {
         self.cancel = Some(cancel.clone());
         self.confirm_revert = None;
         self.confirm_push = None;
+        self.confirm_discard = None;
         cx.notify();
         let ctx = OpCtx {
             progress: progress_tx,
@@ -976,6 +981,25 @@ impl GitPanel {
                 repo.stage(&[change.path])?;
             }
             Ok(OpOutcome::default())
+        });
+    }
+
+    /// Asks before throwing away the working-tree changes of `change`.
+    pub(crate) fn ask_discard(&mut self, change: FileChange, cx: &mut Context<Self>) {
+        self.confirm_discard = Some(change);
+        cx.notify();
+    }
+
+    /// Puts a tracked file back to its staged content; its unstaged changes
+    /// are lost.
+    pub(crate) fn discard(&mut self, change: FileChange, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_op("Discard", window, cx, move |repo, _| {
+            let notice = format!("Discarded changes to {}", change.path.display());
+            repo.discard(&[change.path])?;
+            Ok(OpOutcome {
+                notice: Some(notice),
+                ..Default::default()
+            })
         });
     }
 
@@ -1407,6 +1431,25 @@ impl GitPanel {
                         ),
                 )
             })
+            .when_some(self.confirm_discard.clone(), |el, change| {
+                let c = change.clone();
+                el.child(
+                    banner()
+                        .id("git-discard-prompt")
+                        .border_color(rgb(theme::red()))
+                        .child(format!("Discard the changes to “{}”? They cannot be recovered.", change.path.display()))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(text_button("discard-confirm", "Discard changes", true, self.busy.is_none(), cx.listener(move |this, _: &ClickEvent, w, cx| this.discard(c.clone(), w, cx))))
+                                .child(text_button("discard-cancel", "Cancel", false, true, cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.confirm_discard = None;
+                                    cx.notify();
+                                }))),
+                        ),
+                )
+            })
             .when_some(self.error.clone(), |el, e| el.child(div().px_2().pb_2().text_xs().text_color(rgb(theme::red())).child(e)))
     }
 
@@ -1479,6 +1522,8 @@ impl GitPanel {
                     .as_ref()
                     .is_some_and(|e| e.path == change.path && e.staged == staged);
                 let toggle_change = change.clone();
+                let discard_change =
+                    (discard_action(&change, staged) == Some(DiscardAction::Restore)).then(|| change.clone());
                 let menu = self.change_menu(&change, staged, cx);
                 let probe = self.change_row_bounds.clone();
                 row_base(("git-file", ix).into())
@@ -1526,7 +1571,21 @@ impl GitPanel {
                                 cx.listener(move |_, _: &ClickEvent, _, cx| {
                                     cx.emit(PanelEvent::InsertPath(abs.clone()));
                                 }),
-                            )),
+                            ))
+                            .when_some(discard_change, |el, change| {
+                                el.child(
+                                    icon_button(
+                                        ("discard", ix),
+                                        IconName::Undo2,
+                                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.ask_discard(change.clone(), cx);
+                                        }),
+                                    )
+                                    .tooltip(|w, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new("Discard changes").build(w, cx)
+                                    }),
+                                )
+                            }),
                     )
                     .child(
                         icon_button(
@@ -2462,8 +2521,9 @@ impl GitPanel {
     }
 
     /// Context menu of a staged or changed file: open it in the cell (at
-    /// its first change when its diff is open), reveal, copy its path, and
-    /// stage or unstage it.
+    /// its first change when its diff is open), reveal, copy its path,
+    /// stage or unstage it, and throw its changes away (see
+    /// [`discard_action`]).
     fn change_menu(
         &self,
         change: &FileChange,
@@ -2480,17 +2540,64 @@ impl GitPanel {
         let items = file_menu(cx.weak_entity(), path, first_change, false);
         let panel = cx.weak_entity();
         let change = change.clone();
+        let abs = self.repo.as_ref().map(|r| r.root().join(&change.path));
+        let discard = discard_action(&change, staged);
         move |menu, window, cx| {
-            let panel = panel.clone();
-            let change = change.clone();
-            items(menu, window, cx).separator().item(
+            let stage = {
+                let (panel, change) = (panel.clone(), change.clone());
                 PopupMenuItem::new(if staged { "Unstage file" } else { "Stage file" })
                     .icon(if staged { IconName::Minus } else { IconName::Plus })
                     .on_click(move |_, w, cx| {
                         let _ = panel.update(cx, |p, cx| p.toggle_file(change.clone(), staged, w, cx));
-                    }),
-            )
+                    })
+            };
+            let menu = items(menu, window, cx).separator().item(stage);
+            let (panel, change, abs) = (panel.clone(), change.clone(), abs.clone());
+            match discard {
+                Some(DiscardAction::Restore) => menu.item(
+                    PopupMenuItem::new("Discard changes…")
+                        .icon(IconName::Undo2)
+                        .on_click(move |_, _, cx| {
+                            let _ = panel.update(cx, |p, cx| p.ask_discard(change.clone(), cx));
+                        }),
+                ),
+                // Nothing to restore an untracked file from: discarding it
+                // is deleting it, through the explorer's warning.
+                Some(DiscardAction::Trash) => menu.item(
+                    PopupMenuItem::new("Move to Trash")
+                        .icon(IconName::Trash)
+                        .on_click(move |_, _, cx| {
+                            let Some(abs) = abs.clone() else { return };
+                            let _ = panel.update(cx, |_, cx| cx.emit(PanelEvent::Delete(abs)));
+                        }),
+                ),
+                None => menu,
+            }
         }
+    }
+}
+
+/// How the working-tree changes of a file can be thrown away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiscardAction {
+    /// Tracked: goes back to its staged content.
+    Restore,
+    /// Untracked: there is nothing to go back to, the file is deleted.
+    Trash,
+}
+
+/// What discarding `change` means; `None` when it cannot be discarded: a
+/// staged change is unstaged first, a conflict is resolved by hand.
+pub(crate) fn discard_action(change: &FileChange, staged: bool) -> Option<DiscardAction> {
+    if staged {
+        return None;
+    }
+    match change.kind {
+        ChangeKind::Modified | ChangeKind::Deleted | ChangeKind::TypeChange => Some(DiscardAction::Restore),
+        ChangeKind::Untracked => Some(DiscardAction::Trash),
+        // Added and Renamed only exist staged; a conflict has no staged
+        // content to go back to.
+        ChangeKind::Added | ChangeKind::Renamed | ChangeKind::Conflicted => None,
     }
 }
 
@@ -2710,4 +2817,45 @@ fn paint_graph_row(bounds: Bounds<Pixels>, row: &GraphRow, pushed: bool, head: b
             BorderStyle::Solid,
         ));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{discard_action, DiscardAction};
+    use git_client::{ChangeKind, FileChange};
+
+    fn change(kind: ChangeKind) -> FileChange {
+        FileChange {
+            path: "src/lib.rs".into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn tracked_changes_are_restored_and_untracked_files_trashed() {
+        for kind in [ChangeKind::Modified, ChangeKind::Deleted, ChangeKind::TypeChange] {
+            assert_eq!(
+                discard_action(&change(kind), false),
+                Some(DiscardAction::Restore),
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            discard_action(&change(ChangeKind::Untracked), false),
+            Some(DiscardAction::Trash)
+        );
+        assert_eq!(discard_action(&change(ChangeKind::Conflicted), false), None);
+    }
+
+    #[test]
+    fn staged_changes_cannot_be_discarded() {
+        for kind in [
+            ChangeKind::Added,
+            ChangeKind::Modified,
+            ChangeKind::Deleted,
+            ChangeKind::Renamed,
+        ] {
+            assert_eq!(discard_action(&change(kind), true), None, "{kind:?}");
+        }
+    }
 }

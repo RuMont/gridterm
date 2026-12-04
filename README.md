@@ -21,8 +21,8 @@ Written in Rust on [GPUI](https://github.com/zed-industries/zed/tree/main/crates
 - **Context that follows the active terminal.** The sidebar tools always work on the
   folder and repository of the focused terminal: its shell's current directory,
   re-read whenever the focus changes and every 500 ms. Pin it with 📌.
-- **Git.** Status, staging by file, hunk or single lines (like `git add -p`), commit,
-  undo the last local commit, revert a pushed commit, push and pull with live
+- **Git.** Status, staging by file, hunk or single lines (like `git add -p`),
+  discarding the changes of a file, commit, undo the last local commit, revert a pushed commit, push and pull with live
   progress and cancel. The history is a compact graph of every local and remote
   branch and tag, and opens in a large window with full commit details, per-file
   diffs and links to the commit on GitHub, GitLab, Bitbucket or Azure DevOps.
