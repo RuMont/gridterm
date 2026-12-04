@@ -420,6 +420,12 @@ impl ExplorerPanel {
                     self.preview(r.entry.path, cx);
                 }
             }
+            // ⌘⌫, as in Finder.
+            "backspace" if event.keystroke.modifiers.platform => {
+                if let Some(r) = row {
+                    cx.emit(PanelEvent::Delete(r.entry.path));
+                }
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -1075,6 +1081,12 @@ fn row_menu(
             PopupMenuItem::new("Reveal in Finder")
                 .icon(IconName::ExternalLink)
                 .on_click(move |_, _, _| reveal_in_finder(&finder)),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("Move to Trash")
+                .icon(IconName::Trash)
+                .on_click(emit(PanelEvent::Delete(path.clone()))),
         )
     }
 }

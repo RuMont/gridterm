@@ -150,6 +150,16 @@ impl Render for SettingsPanel {
                     config::SidebarSide::Right => config::SidebarSide::Left,
                 }
             }))
+            .child(section_header("Explorer", None))
+            .child(self.toggle("confirm-delete", "Ask before deleting files", c.explorer.confirm_delete, cx, |c| c.explorer.confirm_delete = !c.explorer.confirm_delete))
+            .child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(rgb(theme::overlay0()))
+                    .child("Deleted files and folders go to the Trash. With this on, a warning asks first."),
+            )
             .child(section_header("Keyboard", None))
             .child(
                 div()

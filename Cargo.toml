@@ -29,6 +29,8 @@ crossbeam-channel = "0.5"
 tempfile = "3"
 log = "0.4"
 env_logger = "0.11"
+# Already in the lockfile via gpui; used to move files to the Trash.
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 layout = { path = "crates/layout" }
 config = { path = "crates/config" }

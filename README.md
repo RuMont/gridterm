@@ -174,7 +174,8 @@ on a folder of the path, so `event` lists `ui/event_handler.rs` before
 double-click opens a pinned tab. Space previews, ↩ opens, ⌥↩ inserts the path into
 the terminal. Clicking a content-search result opens the file at that line.
 Right-click a file or folder for its actions: open, `cd` there, insert or copy its
-path, or reveal it in Finder.
+path, reveal it in Finder, or move it to the Trash (also ⌘⌫). A warning asks before
+deleting; turn it off from the warning itself or in Settings → Explorer.
 
 ## Coding agents
 
@@ -264,6 +265,9 @@ log_limit = 200
 [search]
 max_content_results = 2000    # lines shown by content search
 max_indexed_files = 300000    # cap for the file-name index
+
+[explorer]
+confirm_delete = true         # ask before moving a file to the Trash
 
 [agents]
 claude_ide = true

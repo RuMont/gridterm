@@ -36,6 +36,8 @@ gpui_kit::actions!(
         PrevTab,
         ShowTerminalTab,
         CancelShrink,
+        CancelDelete,
+        ConfirmDelete,
         SendToAgent,
         CloseHistory,
     ]
@@ -45,6 +47,8 @@ gpui_kit::actions!(
 pub const SIDEBAR_CONTEXT: &str = "Sidebar";
 /// Key context of the "shrink grid?" confirmation dialog.
 pub const SHRINK_CONTEXT: &str = "ShrinkDialog";
+/// Key context of the "move to the Trash?" warning.
+pub const DELETE_CONTEXT: &str = "DeleteDialog";
 /// Key context of the ⌘P palette overlay.
 pub const PALETTE_CONTEXT: &str = "Palette";
 /// Key context of the floating git history window.
@@ -263,6 +267,8 @@ pub fn bind_keys(cx: &mut App, keymap: &config::Keymap) {
         KeyBinding::new("escape", ClosePalette, Some(PALETTE_CONTEXT)),
         KeyBinding::new("escape", CloseHistory, Some(HISTORY_CONTEXT)),
         KeyBinding::new("escape", CancelShrink, Some(SHRINK_CONTEXT)),
+        KeyBinding::new("escape", CancelDelete, Some(DELETE_CONTEXT)),
+        KeyBinding::new("enter", ConfirmDelete, Some(DELETE_CONTEXT)),
         KeyBinding::new("escape", ShowTerminalTab, V),
         KeyBinding::new(
             "escape",

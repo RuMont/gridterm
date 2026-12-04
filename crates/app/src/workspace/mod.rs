@@ -17,8 +17,11 @@ use crate::cell::{CellEvent, CellView};
 use crate::panels::{explorer::ExplorerPanel, git::GitPanel, search::SearchPanel, settings::SettingsPanel, PanelEvent};
 use crate::theme;
 
+mod delete;
 #[cfg(feature = "e2e")]
 pub(crate) mod e2e;
+
+pub(crate) use delete::PendingDelete;
 
 /// How often the active terminal's cwd / foreground process is re-read.
 const CWD_POLL: Duration = Duration::from_millis(500);
@@ -158,6 +161,9 @@ pub struct Workspace {
     /// Grid reduction waiting for confirmation (dialog shown).
     pub(crate) pending_shrink: Option<PendingShrink>,
     shrink_focus: FocusHandle,
+    /// File waiting for the "move to the Trash?" warning to be answered.
+    pub(crate) pending_delete: Option<PendingDelete>,
+    delete_focus: FocusHandle,
     /// Container of the sidebar: Tab/⇧Tab cycle inside it instead of jumping
     /// into the cells (those are reached with ⌘1…9).
     pub(crate) sidebar_focus: FocusHandle,
@@ -276,6 +282,8 @@ impl Workspace {
             plus_bounds: Default::default(),
             pending_shrink: None,
             shrink_focus: cx.focus_handle(),
+            pending_delete: None,
+            delete_focus: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
             keymap_editor: None,
             keymap_sub: None,
@@ -1788,6 +1796,10 @@ impl Workspace {
                 self.open_keymap(window, cx);
                 return;
             }
+            PanelEvent::Delete(path) => {
+                self.request_delete(path.clone(), window, cx);
+                return;
+            }
         }
         if self.palette_open {
             self.palette_open = false;
@@ -2682,6 +2694,9 @@ impl Render for Workspace {
             .when(self.history_open, |el| el.child(self.render_history_window(cx)))
             .when_some(self.pending_shrink.clone(), |el, p| {
                 el.child(self.render_shrink_dialog(&p, cx))
+            })
+            .when_some(self.pending_delete.clone(), |el, p| {
+                el.child(self.render_delete_dialog(&p, cx))
             })
             .when_some(self.keymap_editor.clone(), gpui_kit::ParentElement::child)
             .child(self.render_toasts(cx))

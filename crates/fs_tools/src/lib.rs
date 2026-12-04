@@ -5,10 +5,12 @@
 //! (`tree::read_dir`), a pollable background worker (`index::FileIndex`) or a
 //! blocking, cancellable function meant to run on a background thread
 //! (`content::search`). `watch::DirWatcher` reports debounced directory
-//! changes for refreshing expanded explorer directories.
+//! changes for refreshing expanded explorer directories; `trash::move_to_trash`
+//! deletes a file recoverably.
 
 pub mod content;
 pub mod index;
+pub mod trash;
 pub mod tree;
 pub mod watch;
 
