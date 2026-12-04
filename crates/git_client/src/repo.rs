@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{anyhow, bail, Context, Result};
+use git2::build::CheckoutBuilder;
 use git2::{IndexAddOption, Oid, Repository, RepositoryState, ResetType, Sort};
 
 use crate::error::{GitError, GitErrorKind};
@@ -99,6 +100,33 @@ impl GitRepo {
             }
             None => repo.reset_default(None, &targets)?,
         }
+        Ok(())
+    }
+
+    /// Throws away the working-tree changes of the tracked `paths` (relative
+    /// to the root): each file goes back to its staged content, like
+    /// `git restore <path>`; a deleted file comes back. What is staged stays.
+    ///
+    /// # Errors
+    /// If a path is untracked or conflicted: it has no staged content to go
+    /// back to. Nothing is touched in that case.
+    pub fn discard(&self, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let repo = self.repo()?;
+        let index = repo.index()?;
+        let mut checkout = CheckoutBuilder::new();
+        // Paths are literal: a file called `*.rs` must not match the others.
+        checkout.force().disable_pathspec_match(true);
+        for path in paths {
+            if index.get_path(path, 0).is_none() {
+                bail!("{} is not tracked: there is nothing to restore it from", path.display());
+            }
+            checkout.path(path);
+        }
+        repo.checkout_index(Some(&mut repo.index()?), Some(&mut checkout))
+            .context("failed to discard changes")?;
         Ok(())
     }
 

@@ -619,3 +619,58 @@ fn zero_context_and_special_paths() {
         numbered(1..=10).replace("l4\n", "l4\nL4b\n").replace("l8\n", "")
     );
 }
+
+#[test]
+fn discard_restores_modified_and_deleted_files() {
+    let fx = Fixture::new();
+    fx.commit_file("a.txt", "one\n");
+    fx.commit_file("gone.txt", "x\n");
+    fx.commit_file("other.txt", "keep\n");
+    fx.write("a.txt", "changed\n");
+    fx.write("other.txt", "also changed\n");
+    fs::remove_file(fx.dir().join("gone.txt")).unwrap();
+
+    fx.repo.discard(&["a.txt".into(), "gone.txt".into()]).unwrap();
+
+    assert_eq!(fs::read_to_string(fx.dir().join("a.txt")).unwrap(), "one\n");
+    assert_eq!(fs::read_to_string(fx.dir().join("gone.txt")).unwrap(), "x\n");
+    // Only the files asked for.
+    assert_eq!(fx.porcelain(), " M other.txt\n");
+}
+
+#[test]
+fn discard_keeps_what_is_staged() {
+    let fx = Fixture::new();
+    fx.commit_file("a.txt", "one\n");
+    fx.write("a.txt", "staged\n");
+    fx.git(&["add", "a.txt"]);
+    fx.write("a.txt", "staged\nand more\n");
+    assert_eq!(fx.porcelain(), "MM a.txt\n");
+
+    fx.repo.discard(&["a.txt".into()]).unwrap();
+
+    assert_eq!(fs::read_to_string(fx.dir().join("a.txt")).unwrap(), "staged\n");
+    assert_eq!(fx.porcelain(), "M  a.txt\n");
+}
+
+#[test]
+fn discard_refuses_untracked_files_and_takes_paths_literally() {
+    let fx = Fixture::new();
+    fx.commit_file("a.txt", "one\n");
+    fx.commit_file("*.txt", "star\n");
+    fx.write("a.txt", "changed\n");
+    fx.write("*.txt", "star changed\n");
+    fx.write("new.txt", "untracked\n");
+
+    let err = fx.repo.discard(&["new.txt".into()]).unwrap_err();
+    assert!(format!("{err:#}").contains("not tracked"), "{err:#}");
+    assert_eq!(fs::read_to_string(fx.dir().join("new.txt")).unwrap(), "untracked\n");
+    // Rejected as a whole: the tracked file listed with it is not restored.
+    assert!(fx.repo.discard(&["a.txt".into(), "new.txt".into()]).is_err());
+    assert_eq!(fs::read_to_string(fx.dir().join("a.txt")).unwrap(), "changed\n");
+
+    // `*.txt` is that file, not a glob over the others.
+    fx.repo.discard(&["*.txt".into()]).unwrap();
+    assert_eq!(fs::read_to_string(fx.dir().join("*.txt")).unwrap(), "star\n");
+    assert_eq!(fs::read_to_string(fx.dir().join("a.txt")).unwrap(), "changed\n");
+}

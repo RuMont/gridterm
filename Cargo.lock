@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "agents"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crossbeam-channel",
  "futures",
@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "config"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -2035,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "fs_tools"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -2047,6 +2047,7 @@ dependencies = [
  "log",
  "notify 9.0.0",
  "nucleo",
+ "objc2-foundation 0.3.2",
  "parking_lot",
  "tempfile",
  "unicode-segmentation",
@@ -2267,7 +2268,7 @@ dependencies = [
 
 [[package]]
 name = "git_client"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -3049,7 +3050,7 @@ dependencies = [
 
 [[package]]
 name = "gridterm"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "agents",
  "anyhow",
@@ -3875,7 +3876,7 @@ dependencies = [
 
 [[package]]
 name = "layout"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "lazy_static"
@@ -7001,7 +7002,7 @@ dependencies = [
 
 [[package]]
 name = "terminal"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
