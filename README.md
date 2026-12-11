@@ -205,12 +205,20 @@ The server listens only on `127.0.0.1`, uses a random token, and publishes
 ### MCP server
 
 Agents started in a cell get gridterm's MCP tools **without any setup** (no
-`mcp add`). The tools are read-only and always answer about the agent's own cell:
+`mcp add`). They always act on the agent's own cell:
 
 - `get_selection`: the file shown in the cell and the selected lines (1-based, with
   their text).
 - `get_cell_context`: working directory, repository and branch, running processes,
   the file shown and the open tabs.
+- `open_file`: opens a file as a tab of the cell, optionally at a line. It opens in
+  the background, so the terminal stays in view; the tab carries a ✦.
+- `show_tab`: brings an open file, or the terminal, to the front.
+- `close_file`: closes a tab the agent opened. Tabs you opened are out of its reach,
+  and a tab the agent opened stays its own whatever you do with it (you can close
+  it yourself, of course). An agent keeps at most 10 tabs open.
+
+The first two only read; agents ask you before using the others.
 
 | Agent | How it gets the tools |
 |---|---|

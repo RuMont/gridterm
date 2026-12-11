@@ -45,7 +45,23 @@ const AGENT_VIEW_DEBOUNCE: std::time::Duration = std::time::Duration::from_milli
 pub struct FileTab {
     pub viewer: Entity<FileViewer>,
     pub preview: bool,
+    pub origin: TabOrigin,
 }
+
+/// Who opened a file tab. It never changes: a tab an agent opened stays
+/// the agent's to close, whatever the user does with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabOrigin {
+    User,
+    /// An agent, through gridterm's MCP tools, running in the terminal with
+    /// this id (the parent or a child of the cell).
+    Agent {
+        terminal: u64,
+    },
+}
+
+/// File tabs one agent may have open in its cell.
+const MAX_AGENT_TABS: usize = 10;
 
 /// What the tab bar shows for the terminal; re-rendered only when it changes.
 #[derive(Clone, PartialEq, Default)]
@@ -253,7 +269,11 @@ impl CellView {
             i
         } else {
             let viewer = self.new_viewer(path.to_path_buf(), line, window, cx);
-            let tab = FileTab { viewer, preview };
+            let tab = FileTab {
+                viewer,
+                preview,
+                origin: TabOrigin::User,
+            };
             match self.tabs.iter().position(|t| t.preview) {
                 Some(i) if preview => {
                     self.tabs[i] = tab;
@@ -266,6 +286,59 @@ impl CellView {
             }
         };
         self.show(Some(index), cx);
+    }
+
+    /// `open_file` of the agent in `terminal`: opens `path` as a tab in the
+    /// background (what the cell shows does not change), or reuses its tab.
+    /// Returns whether a tab was opened.
+    pub fn open_file_for_agent(
+        &mut self,
+        path: &Path,
+        line: Option<u32>,
+        terminal: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        if let Some(i) = self.tab_of(path, cx) {
+            if let Some(line) = line {
+                self.tabs[i].viewer.update(cx, |v, cx| v.go_to_line(line, window, cx));
+            }
+            return Ok(false);
+        }
+        let origin = TabOrigin::Agent { terminal };
+        if self.tabs.iter().filter(|t| t.origin == origin).count() >= MAX_AGENT_TABS {
+            return Err(format!(
+                "this agent already has {MAX_AGENT_TABS} file tabs open in the cell: close some with close_file first"
+            ));
+        }
+        let viewer = self.new_viewer(path.to_path_buf(), line, window, cx);
+        self.tabs.push(FileTab {
+            viewer,
+            preview: false,
+            origin,
+        });
+        cx.notify();
+        Ok(true)
+    }
+
+    /// `close_file` of the agent in `terminal`: only a tab it opened.
+    pub fn close_file_for_agent(&mut self, path: &Path, terminal: u64, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(i) = self.tab_of(path, cx) else {
+            return Err(format!("{} is not open in this cell", path.display()));
+        };
+        if self.tabs[i].origin != (TabOrigin::Agent { terminal }) {
+            return Err(format!(
+                "{} was not opened by this agent: only tabs opened with open_file can be closed",
+                path.display()
+            ));
+        }
+        self.close_tab(i, cx);
+        Ok(())
+    }
+
+    /// Index of the tab showing `path`.
+    pub fn tab_of(&self, path: &Path, cx: &App) -> Option<usize> {
+        self.tabs.iter().position(|t| t.viewer.read(cx).path() == path)
     }
 
     fn new_viewer(
@@ -322,7 +395,7 @@ impl CellView {
     }
 
     /// Context of this cell for an agent running in it (`get_cell_context`).
-    pub fn agent_context(&self, cx: &App) -> serde_json::Value {
+    pub fn agent_context(&self, caller: Option<u64>, cx: &App) -> serde_json::Value {
         let t = self.terminal.read(cx);
         let cwd = t.cwd().cloned();
         let repo_root = cwd.as_deref().and_then(crate::workspace::find_repo_root);
@@ -341,6 +414,7 @@ impl CellView {
                 "path": tab.viewer.read(cx).path().display().to_string(),
                 "preview": tab.preview,
                 "visible": self.visible == Some(i),
+                "opened_by_you": caller.is_some_and(|terminal| tab.origin == TabOrigin::Agent { terminal }),
             })).collect::<Vec<_>>(),
         })
     }
@@ -631,6 +705,16 @@ impl CellView {
                     this.show(Some(i), cx);
                     this.focus(window, cx);
                 }))
+                // Opened by an agent, not by the user.
+                .when(matches!(tab.origin, TabOrigin::Agent { .. }), |el| {
+                    el.child(
+                        div()
+                            .id(("tab-agent", i))
+                            .flex_none()
+                            .text_color(rgb(crate::theme::mauve()))
+                            .child("✦"),
+                    )
+                })
                 .child(
                     div()
                         .min_w_0()
