@@ -86,6 +86,8 @@ fn stdio_server_lists_and_calls_tools_through_the_socket() {
     let mut socket = AgentSocket::start(&path).unwrap();
     let server = serve(&mut socket, |r| match r.method.as_str() {
         "selection" => json!({ "file": "/p/a.rs", "start_line": 3, "end_line": 5, "text": "x" }),
+        // Arguments reach the app as the request's params.
+        "open_file" => json!({ "opened": r.params["path"], "line": r.params["line"] }),
         _ => json!({ "error": "not running inside a gridterm cell" }),
     });
     let input = [
@@ -95,6 +97,7 @@ fn stdio_server_lists_and_calls_tools_through_the_socket() {
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_selection","arguments":{}}}"#,
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_cell_context","arguments":{}}}"#,
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"open_file","arguments":{"path":"src/a.rs","line":7}}}"#,
     ]
     .join("\n");
     let mut out = Vec::new();
@@ -107,7 +110,7 @@ fn stdio_server_lists_and_calls_tools_through_the_socket() {
         .collect();
     assert_eq!(
         replies.len(),
-        5,
+        6,
         "one reply per request, none for the notification: {replies:?}"
     );
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
@@ -118,8 +121,24 @@ fn stdio_server_lists_and_calls_tools_through_the_socket() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["get_selection", "get_cell_context"]);
-    assert!(replies[1]["result"]["tools"][0]["inputSchema"]["type"] == "object");
+    assert_eq!(
+        names,
+        [
+            "get_selection",
+            "get_cell_context",
+            "open_file",
+            "show_tab",
+            "close_file"
+        ]
+    );
+    let tools = &replies[1]["result"]["tools"];
+    assert!(tools[0]["inputSchema"]["type"] == "object");
+    assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+    assert_eq!(tools[2]["annotations"]["readOnlyHint"], false);
+    assert_eq!(tools[2]["inputSchema"]["required"], json!(["path"]));
+    assert_eq!(tools[2]["inputSchema"]["properties"]["line"]["type"], "integer");
+    let opened: Value = serde_json::from_str(replies[5]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(opened, json!({ "opened": "src/a.rs", "line": 7 }));
     let text: Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(text["start_line"], 3);
     assert_eq!(replies[2]["result"].get("isError"), None);
@@ -133,7 +152,7 @@ fn stdio_server_lists_and_calls_tools_through_the_socket() {
     let seen = server.join().unwrap();
     assert_eq!(
         seen.iter().map(|s| s.1.as_str()).collect::<Vec<_>>(),
-        ["selection", "cell"]
+        ["selection", "cell", "open_file"]
     );
 }
 

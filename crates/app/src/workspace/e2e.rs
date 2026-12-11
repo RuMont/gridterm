@@ -8996,7 +8996,14 @@ async fn mcp_cases(r: &mut Runner<'_>, fx: &Fixture) {
                 .and_then(|r| r["result"]["tools"].as_array())
                 .map_or_default(|t| t.iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect());
             ensure!(
-                names == ["get_selection", "get_cell_context"],
+                names
+                    == [
+                        "get_selection",
+                        "get_cell_context",
+                        "open_file",
+                        "show_tab",
+                        "close_file"
+                    ],
                 "tools {names:?}; replies {replies:?}"
             );
             Ok(names.join(", "))
@@ -9101,6 +9108,133 @@ async fn mcp_cases(r: &mut Runner<'_>, fx: &Fixture) {
         );
         Ok(format!("{c}"))
     });
+
+    case!(
+        r,
+        "M7",
+        "open_file abre en segundo plano, show_tab cambia de pestaña y close_file solo cierra lo que abrió el agente",
+        {
+            use crate::cell::TabOrigin;
+            let file_c = dir.join("c.rs");
+            write(&file_c, "fn c() {}\n");
+            let call = |id: u32, tool: &str, arguments: serde_json::Value| serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":arguments}});
+            let (a, c) = (file_a.display().to_string(), file_c.display().to_string());
+            r.key("cmd-2");
+            r.next_frame().await;
+            let tabs = |r: &mut Runner<'_>| {
+                r.read(|ws, cx| {
+                    let cell = ws.cells[1].read(cx);
+                    let tabs: Vec<_> = cell
+                        .tabs()
+                        .iter()
+                        .map(|t| (t.viewer.read(cx).path().to_path_buf(), t.origin))
+                        .collect();
+                    (tabs, cell.visible_tab())
+                })
+            };
+            let replies = r
+                .mcp_from_cell(
+                    1,
+                    &dir,
+                    &[
+                        init.clone(),
+                        call(2, "open_file", serde_json::json!({ "path": c, "line": 1 })),
+                        mcp_call(3, "get_cell_context"),
+                        call(4, "close_file", serde_json::json!({ "path": a })),
+                        call(5, "open_file", serde_json::json!({ "path": "nope/missing.rs" })),
+                    ],
+                )
+                .await?;
+            let reply = |i: usize| replies.get(i).map_or((true, serde_json::Value::Null), tool_text);
+            let (opened, context, foreign, missing) = (reply(1), reply(2), reply(3), reply(4));
+            ensure!(!opened.0 && opened.1["opened"] == true, "open_file: {}", opened.1);
+            let (open, visible) = tabs(r);
+            let terminal = r.read(|ws, cx| ws.terminals[1].read(cx).id());
+            ensure!(
+                open == [
+                    (file_a.clone(), TabOrigin::User),
+                    (file_c.clone(), TabOrigin::Agent { terminal })
+                ],
+                "tabs after open_file: {open:?}"
+            );
+            ensure!(
+                visible.is_none(),
+                "open_file changed what the cell shows: tab {visible:?}"
+            );
+            let listed = context.1["open_files"].as_array().cloned().unwrap_or_default();
+            ensure!(
+                listed.len() == 2 && listed[0]["opened_by_you"] == false && listed[1]["opened_by_you"] == true,
+                "get_cell_context: {listed:?}"
+            );
+            ensure!(
+                foreign.0
+                    && foreign
+                        .1
+                        .as_str()
+                        .is_some_and(|e| e.contains("was not opened by this agent")),
+                "closing the user's tab: {}",
+                foreign.1
+            );
+            let repo = fx.repo.display().to_string();
+            ensure!(
+                missing.0
+                    && missing
+                        .1
+                        .as_str()
+                        .is_some_and(|e| e.contains(&repo) && e.contains("is not a file")),
+                "relative missing path: {}",
+                missing.1
+            );
+            // To the front and back, then closed; the user's tab stays.
+            let replies = r
+                .mcp_from_cell(
+                    1,
+                    &dir,
+                    &[init.clone(), call(2, "show_tab", serde_json::json!({ "tab": c }))],
+                )
+                .await?;
+            let shown = replies.get(1).map_or((true, serde_json::Value::Null), tool_text);
+            let front = tabs(r).1;
+            r.shot("M7-agent-tab");
+            r.key("escape"); // back to the terminal tab to run the agent
+            r.next_frame().await;
+            ensure!(
+                !shown.0 && front == Some(1),
+                "show_tab: {} (visible tab {front:?})",
+                shown.1
+            );
+            let replies = r
+                .mcp_from_cell(
+                    1,
+                    &dir,
+                    &[
+                        init.clone(),
+                        call(2, "show_tab", serde_json::json!({ "tab": c })),
+                        call(3, "show_tab", serde_json::json!({ "tab": "terminal" })),
+                        call(4, "close_file", serde_json::json!({ "path": c })),
+                        call(5, "close_file", serde_json::json!({ "path": c })),
+                    ],
+                )
+                .await?;
+            let reply = |i: usize| replies.get(i).map_or((true, serde_json::Value::Null), tool_text);
+            ensure!(
+                !reply(2).0 && reply(2).1["showing"] == "terminal",
+                "show_tab terminal: {}",
+                reply(2).1
+            );
+            ensure!(!reply(3).0, "close_file: {}", reply(3).1);
+            ensure!(reply(4).0, "closing it twice did not fail: {}", reply(4).1);
+            let (open, visible) = tabs(r);
+            ensure!(
+                open == [(file_a.clone(), TabOrigin::User)] && visible.is_none(),
+                "at the end: {open:?}, visible {visible:?}"
+            );
+            Ok(format!(
+                "abierta sin mostrarse; «{}»; al frente y de vuelta; cerrada",
+                foreign.1.as_str().unwrap_or_default()
+            ))
+        }
+    );
 
     case!(r, "M9", "Cada consulta por el socket responde en < 50 ms", {
         let socket = r
