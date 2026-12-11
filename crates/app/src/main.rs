@@ -2,6 +2,7 @@ mod actions;
 mod cell;
 mod definition;
 mod diff_highlight;
+mod dock;
 mod external;
 mod highlight;
 mod keymap_editor;
@@ -20,6 +21,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         let socket = std::env::var_os(agents::socket::SOCKET_ENV).map(std::path::PathBuf::from);
         agents::mcp_stdio::run(std::io::stdin().lock(), std::io::stdout().lock(), socket);
+        return;
+    }
+    // `gridterm agent-event`: a hook of an agent in a cell reports its status.
+    if std::env::args().nth(1).as_deref() == Some("agent-event") {
+        let socket = std::env::var_os(agents::socket::SOCKET_ENV).map(std::path::PathBuf::from);
+        agents::status::forward(std::io::stdin().lock(), socket.as_deref());
         return;
     }
     // `gridterm open [DIR] [-- COMMAND…]`: a terminal in the running app.

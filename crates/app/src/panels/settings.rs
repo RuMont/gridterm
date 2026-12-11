@@ -181,7 +181,7 @@ impl Render for SettingsPanel {
                     .text_color(rgb(theme::overlay0()))
                     .child("Claude Code and opencode running in a cell see the file shown in that cell and its selection (⌥⌘K sends it to the prompt)."),
             )
-            .child(self.toggle("agents-mcp", "MCP tools for agents in cells", c.agents.mcp, cx, |c| c.agents.mcp = !c.agents.mcp))
+            .child(self.toggle("agents-mcp", "MCP tools and status of agents in cells", c.agents.mcp, cx, |c| c.agents.mcp = !c.agents.mcp))
             .child(
                 div()
                     .px_3()

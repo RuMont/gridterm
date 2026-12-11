@@ -39,8 +39,15 @@ Written in Rust on [GPUI](https://github.com/zed-industries/zed/tree/main/crates
 - **Smart links.** ⌘-click a URL to open it, a `path:line` to open the file at that
   line, or a folder to reveal it in the Explorer. OSC 8 hyperlinks and URLs that
   wrap across rows work too.
-- **Busy indicator.** A cell running a command (a dev server, tests, an agent) gets an
+- **Busy indicator.** A cell running a command (a dev server, tests) gets an
   orange frame and a dot on its tab; the dot pulses while the command prints.
+- **Agent status.** A Claude Code session tells its cell what it is doing, so an
+  agent sitting at its prompt no longer looks like a running command: a mauve dot
+  pulses while it works, a green dot marks a turn that ended while you were
+  elsewhere, and a yellow frame around the cell means it is waiting for you (a
+  permission, a question, a plan to approve). The Dock icon counts the agents
+  waiting and bounces when one starts to while gridterm is in the background. A
+  program that rings the terminal bell out of focus asks for you the same way.
 - **Child terminals.** Right-click a cell's tabs → *New terminal in cell* to open
   more terminals that share the cell's files and agent context.
 - **Coding agents.** Claude Code's `/ide` protocol and a built-in MCP server, with
@@ -229,8 +236,23 @@ Agents' global configuration (`~/.claude.json`, `~/.omp/agent/mcp.json`,
 `~/.copilot/mcp-config.json`, opencode's) is never modified; generated files live in
 `~/.config/gridterm/agents/`.
 
+### Agent status
+
+The plugin Claude Code loads from gridterm also carries hooks: on every change
+(a prompt submitted, a permission asked or resolved, a turn ended or interrupted, the
+session over) Claude Code runs `gridterm agent-event`, which tells the app through
+the same private socket as the MCP tools. The hooks are asynchronous, so the agent
+never waits for them, and only the name of the event and of the tool is sent.
+Tested with Claude Code 2.1.345.
+
+Claude Code reports nothing when you approve a permission prompt (the next event
+comes when the tool ends), so pressing ↩ or the number of an option in a waiting
+terminal counts as the answer. Other agents have no status yet and keep the busy
+indicator of a plain command; any of them can still get your attention with the
+terminal bell.
+
 Both integrations can be turned off in *Settings → Agents* or in the configuration
-file (`[agents] claude_ide = false`, `mcp = false`).
+file (`[agents] claude_ide = false`, `mcp = false`; the status hooks come with `mcp`).
 
 ## Configuration
 
