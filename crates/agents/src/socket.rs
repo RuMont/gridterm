@@ -66,6 +66,8 @@ pub struct AgentRequest {
     /// Process on the other end of the socket (from the kernel).
     pub peer_pid: Option<i32>,
     pub method: String,
+    /// Arguments of the request (`Null` when it has none).
+    pub params: Value,
     reply: mpsc::Sender<Value>,
 }
 
@@ -183,18 +185,20 @@ fn serve(stream: UnixStream, tx: UnboundedSender<AgentRequest>, stop: Arc<Atomic
             break;
         }
         let Ok(line) = line else { break };
-        let (id, method) = match serde_json::from_str::<Value>(&line) {
-            Ok(v) => (
+        let (id, method, params) = match serde_json::from_str::<Value>(&line) {
+            Ok(mut v) => (
                 v.get("id").cloned().unwrap_or(Value::Null),
                 v.get("method").and_then(Value::as_str).unwrap_or("").to_string(),
+                v.get_mut("params").map_or(Value::Null, Value::take),
             ),
-            Err(_) => (Value::Null, String::new()),
+            Err(_) => (Value::Null, String::new(), Value::Null),
         };
         let (reply_tx, reply_rx) = mpsc::channel();
         let answer = if tx
             .unbounded_send(AgentRequest {
                 peer_pid: peer,
                 method,
+                params,
                 reply: reply_tx,
             })
             .is_err()
@@ -218,12 +222,17 @@ fn serve(stream: UnixStream, tx: UnboundedSender<AgentRequest>, stop: Arc<Atomic
 /// Client side: asks the app at `socket` and returns the result (or the
 /// app's error message).
 pub fn request(socket: &Path, method: &str) -> Result<Value, String> {
+    request_with(socket, method, Value::Null)
+}
+
+/// Like [`request`], with arguments.
+pub fn request_with(socket: &Path, method: &str, params: Value) -> Result<Value, String> {
     let mut stream =
         UnixStream::connect(socket).map_err(|e| format!("cannot reach gridterm ({}): {e}", socket.display()))?;
     stream
         .set_read_timeout(Some(ANSWER_TIMEOUT + Duration::from_secs(1)))
         .ok();
-    writeln!(stream, "{}", json!({ "id": 1, "method": method })).map_err(|e| e.to_string())?;
+    writeln!(stream, "{}", json!({ "id": 1, "method": method, "params": params })).map_err(|e| e.to_string())?;
     let mut line = String::new();
     BufReader::new(stream)
         .read_line(&mut line)

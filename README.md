@@ -39,8 +39,15 @@ Written in Rust on [GPUI](https://github.com/zed-industries/zed/tree/main/crates
 - **Smart links.** ⌘-click a URL to open it, a `path:line` to open the file at that
   line, or a folder to reveal it in the Explorer. OSC 8 hyperlinks and URLs that
   wrap across rows work too.
-- **Busy indicator.** A cell running a command (a dev server, tests, an agent) gets an
+- **Busy indicator.** A cell running a command (a dev server, tests) gets an
   orange frame and a dot on its tab; the dot pulses while the command prints.
+- **Agent status.** A Claude Code session tells its cell what it is doing, so an
+  agent sitting at its prompt no longer looks like a running command: a mauve dot
+  pulses while it works, a green dot marks a turn that ended while you were
+  elsewhere, and a yellow frame around the cell means it is waiting for you (a
+  permission, a question, a plan to approve). The Dock icon counts the agents
+  waiting and bounces when one starts to while gridterm is in the background. A
+  program that rings the terminal bell out of focus asks for you the same way.
 - **Child terminals.** Right-click a cell's tabs → *New terminal in cell* to open
   more terminals that share the cell's files and agent context.
 - **Coding agents.** Claude Code's `/ide` protocol and a built-in MCP server, with
@@ -198,12 +205,20 @@ The server listens only on `127.0.0.1`, uses a random token, and publishes
 ### MCP server
 
 Agents started in a cell get gridterm's MCP tools **without any setup** (no
-`mcp add`). The tools are read-only and always answer about the agent's own cell:
+`mcp add`). They always act on the agent's own cell:
 
 - `get_selection`: the file shown in the cell and the selected lines (1-based, with
   their text).
 - `get_cell_context`: working directory, repository and branch, running processes,
   the file shown and the open tabs.
+- `open_file`: opens a file as a tab of the cell, optionally at a line. It opens in
+  the background, so the terminal stays in view; the tab carries a ✦.
+- `show_tab`: brings an open file, or the terminal, to the front.
+- `close_file`: closes a tab the agent opened. Tabs you opened are out of its reach,
+  and a tab the agent opened stays its own whatever you do with it (you can close
+  it yourself, of course). An agent keeps at most 10 tabs open.
+
+The first two only read; agents ask you before using the others.
 
 | Agent | How it gets the tools |
 |---|---|
@@ -229,8 +244,23 @@ Agents' global configuration (`~/.claude.json`, `~/.omp/agent/mcp.json`,
 `~/.copilot/mcp-config.json`, opencode's) is never modified; generated files live in
 `~/.config/gridterm/agents/`.
 
+### Agent status
+
+The plugin Claude Code loads from gridterm also carries hooks: on every change
+(a prompt submitted, a permission asked or resolved, a turn ended or interrupted, the
+session over) Claude Code runs `gridterm agent-event`, which tells the app through
+the same private socket as the MCP tools. The hooks are asynchronous, so the agent
+never waits for them, and only the name of the event and of the tool is sent.
+Tested with Claude Code 2.1.345.
+
+Claude Code reports nothing when you approve a permission prompt (the next event
+comes when the tool ends), so pressing ↩ or the number of an option in a waiting
+terminal counts as the answer. Other agents have no status yet and keep the busy
+indicator of a plain command; any of them can still get your attention with the
+terminal bell.
+
 Both integrations can be turned off in *Settings → Agents* or in the configuration
-file (`[agents] claude_ide = false`, `mcp = false`).
+file (`[agents] claude_ide = false`, `mcp = false`; the status hooks come with `mcp`).
 
 ## Configuration
 

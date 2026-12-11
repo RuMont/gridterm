@@ -187,6 +187,13 @@ pub struct Workspace {
     pub(crate) agent_files: Option<agents::integration::AgentFiles>,
     /// Socket requests answered (diagnostics/e2e).
     pub(crate) agent_requests: u32,
+    /// The workspace's window, for work started outside a window callback.
+    window: AnyWindowHandle,
+    /// Terminals whose agent is blocked on a prompt, with the tool the
+    /// prompt is about (see `agents::status::signal`).
+    agent_prompts: std::collections::HashMap<u64, Option<String>>,
+    /// Terminals that need the user, as last shown on the Dock icon.
+    dock_waiting: usize,
     _agent_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
@@ -227,6 +234,17 @@ impl Workspace {
                 None => window.focus(&this.focus_handle, cx),
             }),
         );
+
+        // Back in gridterm: what the focused terminal had to say is seen.
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                return;
+            }
+            let focused = this.all_terminals(cx).into_iter().find(|t| t.read(cx).is_focused());
+            if let Some(t) = focused {
+                t.update(cx, terminal::TerminalView::mark_seen);
+            }
+        }));
 
         let poll = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(CWD_POLL).await;
@@ -296,6 +314,9 @@ impl Workspace {
             agent_socket: None,
             agent_files: None,
             agent_requests: 0,
+            window: window.window_handle(),
+            agent_prompts: Default::default(),
+            dock_waiting: 0,
             _agent_task: None,
             _subscriptions: subscriptions,
             _poll: poll,
@@ -475,6 +496,7 @@ impl Workspace {
             return;
         }
         self._agent_task = None;
+        let window = self.window;
         self.agent_socket = None;
         self.agent_files = None;
         if !enabled {
@@ -501,7 +523,11 @@ impl Workspace {
                     self._agent_task = Some(cx.spawn(async move |this, cx| {
                         use futures::StreamExt as _;
                         while let Some(request) = requests.next().await {
-                            if this.update(cx, |ws, cx| ws.answer_agent(request, cx)).is_err() {
+                            // The tab tools need the window (viewers, focus).
+                            let answered = cx.update_window(window, |_, window, cx| {
+                                this.update(cx, |ws, cx| ws.answer_agent(request, window, cx))
+                            });
+                            if !matches!(answered, Ok(Ok(()))) {
                                 break;
                             }
                         }
@@ -516,19 +542,189 @@ impl Workspace {
 
     /// Answers `gridterm mcp`: only with the context of the cell whose shell
     /// the asking process (known from the kernel) descends from.
-    fn answer_agent(&mut self, request: agents::socket::AgentRequest, cx: &mut Context<Self>) {
+    fn answer_agent(&mut self, request: agents::socket::AgentRequest, window: &mut Window, cx: &mut Context<Self>) {
         self.agent_requests += 1;
-        let index = request.peer_pid.and_then(|pid| self.cell_of_pid(pid, cx));
-        let Some(i) = index else {
+        if request.method == agents::status::SOCKET_METHOD {
+            let known = match (request.peer_pid, agents::status::HookEvent::from_json(&request.params)) {
+                (Some(pid), Some(event)) => self.on_agent_event(pid, &event, cx),
+                _ => false,
+            };
+            return request.respond(serde_json::json!({ "ok": known }));
+        }
+        // The caller's terminal, and the cell it is a tab of.
+        let caller = request.peer_pid.and_then(|pid| {
+            let terminal = self.terminal_of_pid(pid, cx)?.read(cx).id();
+            Some((self.cell_of_pid(pid, cx)?, terminal))
+        });
+        let Some((i, terminal)) = caller else {
             return request.respond(serde_json::json!({ "error": "not running inside a gridterm cell" }));
         };
-        let cell = self.cells[i].read(cx);
         let answer = match request.method.as_str() {
-            "selection" => selection_json(&cell.agent_view(cx)),
-            "cell" => cell.agent_context(cx),
+            "selection" => selection_json(&self.cells[i].read(cx).agent_view(cx)),
+            "cell" => self.cells[i].read(cx).agent_context(Some(terminal), cx),
+            "open_file" | "show_tab" | "close_file" => self
+                .agent_tab_request(i, terminal, &request.method, &request.params, window, cx)
+                .unwrap_or_else(|e| serde_json::json!({ "error": e })),
             other => serde_json::json!({ "error": format!("unknown request: {other}") }),
         };
         request.respond(answer);
+    }
+
+    /// The tab tools of the agent in `terminal` (a terminal of cell `index`):
+    /// it opens files in the background, brings any tab of its cell to the
+    /// front and closes only what it opened.
+    fn agent_tab_request(
+        &mut self,
+        index: usize,
+        terminal: u64,
+        method: &str,
+        params: &serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let cell = self.cells[index].clone();
+        let text = |key: &str| {
+            params
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("missing argument: {key}"))
+        };
+        // Relative paths are the agent's: from its terminal's directory.
+        let resolve = |path: &str, cx: &App| {
+            let path = std::path::Path::new(path);
+            if path.is_absolute() {
+                return Ok(path.to_path_buf());
+            }
+            let cwd = cell
+                .read(cx)
+                .terminals()
+                .find(|t| t.read(cx).id() == terminal)
+                .and_then(|t| t.read(cx).cwd().cloned());
+            cwd.map(|cwd| cwd.join(path))
+                .ok_or_else(|| format!("cannot resolve {}: the terminal's directory is unknown", path.display()))
+        };
+        // A change of what the cell shows moves the keyboard with it, but
+        // only when the cell already had it.
+        let had_focus = cell.read(cx).contains_focused(window, cx);
+        let answer = match method {
+            "open_file" => {
+                let path = resolve(text("path")?, cx)?;
+                if !path.is_file() {
+                    return Err(format!("{} is not a file", path.display()));
+                }
+                let line = params
+                    .get("line")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|l| u32::try_from(l).ok())
+                    .filter(|l| *l > 0);
+                let opened = cell.update(cx, |c, cx| c.open_file_for_agent(&path, line, terminal, window, cx))?;
+                serde_json::json!({ "path": path.display().to_string(), "opened": opened, "already_open": !opened })
+            }
+            "show_tab" => {
+                let tab = text("tab")?;
+                let shown = if tab == "terminal" {
+                    let position = cell
+                        .read(cx)
+                        .terminals()
+                        .position(|t| t.read(cx).id() == terminal)
+                        .unwrap_or(0);
+                    cell.update(cx, |c, cx| c.show_terminal(position, cx));
+                    "terminal".to_string()
+                } else {
+                    let path = resolve(tab, cx)?;
+                    let i = cell.read(cx).tab_of(&path, cx).ok_or_else(|| {
+                        format!(
+                            "{} is not open in this cell: open it with open_file first",
+                            path.display()
+                        )
+                    })?;
+                    cell.update(cx, |c, cx| c.show(Some(i), cx));
+                    path.display().to_string()
+                };
+                serde_json::json!({ "showing": shown })
+            }
+            "close_file" => {
+                let path = resolve(text("path")?, cx)?;
+                cell.update(cx, |c, cx| c.close_file_for_agent(&path, terminal, cx))?;
+                serde_json::json!({ "closed": path.display().to_string() })
+            }
+            other => return Err(format!("unknown request: {other}")),
+        };
+        if had_focus {
+            crate::cell::focus_cell(&cell, window, cx);
+        }
+        cx.notify();
+        Ok(answer)
+    }
+
+    /// A hook of the agent running as (an ancestor of) `pid` reports a change
+    /// of status. False when the process is in none of the terminals.
+    pub(crate) fn on_agent_event(
+        &mut self,
+        pid: i32,
+        event: &agents::status::HookEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use agents::status::Signal;
+        use terminal::AgentState;
+        let Some(view) = self.terminal_of_pid(pid, cx) else {
+            return false;
+        };
+        let id = view.read(cx).id();
+        // What the view shows wins: the user may have answered the prompt.
+        let waiting = matches!(view.read(cx).agent(), Some(AgentState::Waiting { .. }));
+        if !waiting {
+            self.agent_prompts.remove(&id);
+        }
+        let waiting_on = self.agent_prompts.get(&id).map(Option::as_deref);
+        let Some(signal) = agents::status::signal(event, waiting_on) else {
+            return true;
+        };
+        self.agent_prompts.remove(&id);
+        let state = match signal {
+            Signal::Idle | Signal::Interrupted => Some(AgentState::Idle),
+            Signal::Working => Some(AgentState::Working),
+            Signal::Waiting { tool, reply_resumes } => {
+                self.agent_prompts.insert(id, tool);
+                Some(AgentState::Waiting { reply_resumes })
+            }
+            // Not news when the user is looking at it.
+            Signal::Finished if view.read(cx).is_focused() && crate::dock::app_is_active() => Some(AgentState::Idle),
+            Signal::Finished => Some(AgentState::Done),
+            Signal::Gone => None,
+        };
+        view.update(cx, |t, cx| t.set_agent(state, cx));
+        self.sync_dock(cx);
+        true
+    }
+
+    /// Terminal whose shell `pid` descends from.
+    fn terminal_of_pid(&self, pid: i32, cx: &App) -> Option<Entity<TerminalView>> {
+        self.all_terminals(cx).into_iter().find(|t| {
+            t.read(cx)
+                .child_pid()
+                .is_some_and(|shell| terminal::cwd::is_descendant(pid, shell))
+        })
+    }
+
+    /// Keeps the Dock icon in step with the terminals that need the user:
+    /// a badge with how many, and a bounce when there are more than before
+    /// while gridterm is in the background.
+    fn sync_dock(&mut self, cx: &App) {
+        let waiting = self
+            .all_terminals(cx)
+            .iter()
+            .filter(|t| t.read(cx).indicator() == terminal::Indicator::NeedsYou)
+            .count();
+        if waiting == self.dock_waiting {
+            return;
+        }
+        if waiting > self.dock_waiting && !crate::dock::app_is_active() {
+            crate::dock::request_attention();
+        }
+        self.dock_waiting = waiting;
+        crate::dock::set_badge(waiting);
     }
 
     // ---- agents: Claude Code IDE integration -------------------------------------
@@ -1309,6 +1505,9 @@ impl Workspace {
         for t in self.all_terminals(cx) {
             t.update(cx, terminal::TerminalView::refresh_activity);
         }
+        // Also what the views change on their own (an answered prompt, a
+        // bell, an agent that exited).
+        self.sync_dock(cx);
     }
 
     /// Only the active terminal is polled (it drives the tools' context);

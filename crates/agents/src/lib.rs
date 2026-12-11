@@ -5,3 +5,4 @@ pub mod integration;
 pub(crate) mod jsonrpc;
 pub mod mcp_stdio;
 pub mod socket;
+pub mod status;
