@@ -35,6 +35,77 @@ gpui_kit::actions!(
     ]
 );
 
+/// What the agent in a terminal says it is doing (it reports it through
+/// gridterm's hooks; a plain program has no such state).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentState {
+    /// At its prompt, with nothing new to look at.
+    Idle,
+    /// In a turn.
+    Working,
+    /// Blocked until the user answers a prompt.
+    Waiting {
+        /// The answer (↩ or a digit) lets the agent go on without telling
+        /// until much later: take the answer itself as "working again".
+        reply_resumes: bool,
+    },
+    /// Ended a turn the user has not looked at yet.
+    Done,
+}
+
+/// What a terminal shows next to its number, and its cell around it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Indicator {
+    #[default]
+    None,
+    /// A command runs quietly.
+    Running,
+    /// A command runs and prints.
+    Working,
+    /// An agent is in a turn.
+    AgentWorking,
+    /// An agent ended a turn nobody has looked at.
+    AgentDone,
+    /// An agent waits for an answer, or a program rang the bell unseen.
+    NeedsYou,
+}
+
+impl Indicator {
+    /// Which of two indicators a cell with several terminals shows.
+    pub fn rank(self) -> u8 {
+        match self {
+            Indicator::None => 0,
+            Indicator::AgentDone => 1,
+            Indicator::Running => 2,
+            Indicator::Working => 3,
+            Indicator::AgentWorking => 4,
+            Indicator::NeedsYou => 5,
+        }
+    }
+
+    /// What a terminal shows: the agent's own word when an agent runs in
+    /// it, else what its process does. An unseen bell asks for the user
+    /// whatever runs.
+    pub fn of(agent: Option<AgentState>, bell: bool, activity: Activity) -> Self {
+        match (agent, bell) {
+            (Some(AgentState::Waiting { .. }), _) | (_, true) => Indicator::NeedsYou,
+            (Some(AgentState::Working), false) => Indicator::AgentWorking,
+            (Some(AgentState::Done), false) => Indicator::AgentDone,
+            (Some(AgentState::Idle), false) => Indicator::None,
+            (None, false) => match activity {
+                Activity::Idle => Indicator::None,
+                Activity::Running => Indicator::Running,
+                Activity::Working => Indicator::Working,
+            },
+        }
+    }
+
+    /// A plain command runs (what frames the cell in orange).
+    pub fn is_command(self) -> bool {
+        matches!(self, Indicator::Running | Indicator::Working)
+    }
+}
+
 /// Key context used for terminal-specific key bindings.
 pub const KEY_CONTEXT: &str = "Terminal";
 /// What runs in a terminal.
@@ -211,6 +282,11 @@ pub struct TerminalView {
     program_seen_at: Option<Instant>,
     running_since: Option<Instant>,
     activity: Activity,
+    /// Reported by the agent running here, if one does.
+    agent: Option<AgentState>,
+    /// The program rang the bell while the terminal was not focused.
+    bell: bool,
+    focused: bool,
     blink_task: Option<Task<()>>,
     hovered_link: Option<HoveredLink>,
     last_mouse: Option<Point<Pixels>>,
@@ -297,6 +373,8 @@ impl TerminalView {
         let focus_handle = cx.focus_handle();
         cx.on_focus(&focus_handle, window, |this, _, cx| {
             this.term.lock().is_focused = true;
+            this.focused = true;
+            this.mark_seen(cx);
             this.report_focus(true);
             cx.emit(TerminalViewEvent::Focused);
             cx.notify();
@@ -304,6 +382,7 @@ impl TerminalView {
         .detach();
         cx.on_blur(&focus_handle, window, |this, _, cx| {
             this.term.lock().is_focused = false;
+            this.focused = false;
             this.report_focus(false);
             cx.notify();
         })
@@ -346,6 +425,9 @@ impl TerminalView {
             program_seen_at: None,
             running_since: None,
             activity: Activity::Idle,
+            agent: None,
+            bell: false,
+            focused: false,
             blink_task: None,
             hovered_link: None,
             last_mouse: None,
@@ -656,6 +738,51 @@ impl TerminalView {
         self.activity
     }
 
+    /// What the agent running here last reported (`None`: no agent).
+    pub fn agent(&self) -> Option<AgentState> {
+        self.agent
+    }
+
+    /// Records what the agent running here reports (`None`: it is gone).
+    pub fn set_agent(&mut self, agent: Option<AgentState>, cx: &mut Context<Self>) {
+        if self.agent != agent {
+            self.agent = agent;
+            cx.notify();
+        }
+    }
+
+    /// Whether the terminal holds the keyboard focus.
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    /// The user is looking at this terminal: a finished turn and the bell
+    /// are no longer news. (A waiting agent keeps waiting.)
+    pub fn mark_seen(&mut self, cx: &mut Context<Self>) {
+        let done = self.agent == Some(AgentState::Done);
+        if done {
+            self.agent = Some(AgentState::Idle);
+        }
+        if done || self.bell {
+            self.bell = false;
+            cx.notify();
+        }
+    }
+
+    /// What to show for this terminal: the agent's own word when an agent
+    /// runs here, else what the process does.
+    pub fn indicator(&self) -> Indicator {
+        Indicator::of(self.agent, self.bell, self.activity)
+    }
+
+    /// The user answered in the terminal (↩ or a digit): a prompt whose
+    /// answer is not reported is taken as answered.
+    fn note_reply(&mut self) {
+        if self.agent == Some(AgentState::Waiting { reply_resumes: true }) {
+            self.agent = Some(AgentState::Working);
+        }
+    }
+
     /// Re-evaluates the terminal's [`Activity`]. A command runs while a
     /// program other than the shell is in the foreground; the shell itself
     /// comes to the front between the commands of a loop or a script, so
@@ -688,9 +815,14 @@ impl TerminalView {
             true if recent(self.running_since) || recent(self.last_output_at) => Activity::Working,
             true => Activity::Running,
         };
-        let changed = activity != self.activity;
+        // An agent that died without saying goodbye: its program is gone.
+        let agent_gone = !running && self.agent.is_some();
+        let changed = activity != self.activity || agent_gone;
         if changed {
             self.activity = activity;
+            if agent_gone {
+                self.agent = None;
+            }
             cx.notify();
         }
         changed
@@ -833,7 +965,12 @@ impl TerminalView {
                     };
                     self.write(format(ws).into_bytes());
                 }
-                AlacEvent::Bell => {}
+                AlacEvent::Bell => {
+                    if !self.focused && !self.bell {
+                        self.bell = true;
+                        cx.notify();
+                    }
+                }
                 AlacEvent::Exit | AlacEvent::ChildExit(_) => {
                     if !self.exited {
                         self.exited = true;
@@ -897,6 +1034,9 @@ impl TerminalView {
         let mode = *self.term.lock().mode();
         if let Some(bytes) = keys::to_esc(&input, mode, self.settings.option_as_meta) {
             self.note_input();
+            if bytes == b"\r" {
+                self.note_reply();
+            }
             {
                 let mut term = self.term.lock();
                 term.scroll_display(Scroll::Bottom);
@@ -1786,6 +1926,10 @@ impl EntityInputHandler for TerminalView {
         self.marked_text = None;
         if !text.is_empty() {
             self.note_input();
+            // Prompts take the number of an option as the answer.
+            if matches!(text.as_bytes(), [b'1'..=b'9']) {
+                self.note_reply();
+            }
             {
                 let mut term = self.term.lock();
                 term.scroll_display(Scroll::Bottom);
@@ -1845,7 +1989,50 @@ impl TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::{scrollbar_thumb, SCROLLBAR_MIN_THUMB};
+    use super::{scrollbar_thumb, Activity, AgentState, Indicator, SCROLLBAR_MIN_THUMB};
+
+    #[test]
+    fn an_agent_speaks_for_its_terminal() {
+        let waiting = AgentState::Waiting { reply_resumes: true };
+        // Without an agent: what the process does.
+        assert_eq!(Indicator::of(None, false, Activity::Idle), Indicator::None);
+        assert_eq!(Indicator::of(None, false, Activity::Running), Indicator::Running);
+        assert_eq!(Indicator::of(None, false, Activity::Working), Indicator::Working);
+        // An agent at its prompt is a running process, but not a busy cell.
+        for activity in [Activity::Running, Activity::Working] {
+            assert_eq!(Indicator::of(Some(AgentState::Idle), false, activity), Indicator::None);
+            assert_eq!(
+                Indicator::of(Some(AgentState::Working), false, activity),
+                Indicator::AgentWorking
+            );
+            assert_eq!(
+                Indicator::of(Some(AgentState::Done), false, activity),
+                Indicator::AgentDone
+            );
+            assert_eq!(Indicator::of(Some(waiting), false, activity), Indicator::NeedsYou);
+        }
+        // An unseen bell asks for the user whatever runs.
+        assert_eq!(Indicator::of(None, true, Activity::Idle), Indicator::NeedsYou);
+        assert_eq!(
+            Indicator::of(Some(AgentState::Working), true, Activity::Working),
+            Indicator::NeedsYou
+        );
+    }
+
+    #[test]
+    fn a_cell_shows_its_most_pressing_terminal_and_frames_only_commands() {
+        let by_rank = [
+            Indicator::None,
+            Indicator::AgentDone,
+            Indicator::Running,
+            Indicator::Working,
+            Indicator::AgentWorking,
+            Indicator::NeedsYou,
+        ];
+        assert!(by_rank.windows(2).all(|w| w[0].rank() < w[1].rank()));
+        let commands: Vec<_> = by_rank.iter().filter(|i| i.is_command()).collect();
+        assert_eq!(commands, [&Indicator::Running, &Indicator::Working]);
+    }
     use gpui_kit::{point, px, Bounds};
 
     #[test]

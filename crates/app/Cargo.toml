@@ -30,6 +30,10 @@ regex = "1"
 # Same version as gpui-kit's editor (its LSP hooks take these types).
 lsp-types = "0.97"
 libc.workspace = true
+# The Dock badge and bounce (already in the lockfile via gpui).
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
 toml.workspace = true
 serde.workspace = true
 # Same versions/features as gpui-component's `syntect` feature (shared build).

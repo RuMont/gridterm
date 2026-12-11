@@ -2,6 +2,8 @@
 //! server automatically, without touching the agents' own configuration:
 //!
 //! - Claude Code: a plugin directory passed in `CLAUDE_CODE_PLUGIN_DIRS`.
+//!   The plugin also carries the hooks that report the agent's status
+//!   (see `status`).
 //! - omp and Copilot CLI accept it only as a command-line option
 //!   (`--plugin-dir`, `--additional-mcp-config`): a zsh integration defines
 //!   `omp` / `copilot` functions that add it. zsh starts with our `ZDOTDIR`,
@@ -51,6 +53,7 @@ pub fn write_agent_files(dir: &Path, exe: &Path) -> io::Result<AgentFiles> {
     // Claude Code plugin layout (also what omp's --plugin-dir loads).
     write(&files.plugin_dir.join(".claude-plugin/plugin.json"), &manifest)?;
     write(&files.plugin_dir.join(".mcp.json"), &mcp)?;
+    write(&files.plugin_dir.join("hooks/hooks.json"), &status_hooks(&exe))?;
     write(
         &files.copilot_config,
         &json!({
@@ -64,6 +67,24 @@ pub fn write_agent_files(dir: &Path, exe: &Path) -> io::Result<AgentFiles> {
         let _ = std::fs::remove_file(dir.join(format!("subcommands-{agent}")));
     }
     Ok(files)
+}
+
+/// Hooks that forward the agent's status changes to the app. `async`: the
+/// agent never waits for them.
+fn status_hooks(exe: &str) -> serde_json::Value {
+    // The command is a shell line: quote the path (it may contain spaces).
+    let command = format!("'{}' agent-event", exe.replace('\'', r"'\''"));
+    let hooks: serde_json::Map<String, serde_json::Value> = crate::status::HOOK_EVENTS
+        .iter()
+        .map(|event| {
+            let hook = json!({ "type": "command", "command": command, "async": true, "timeout": 10 });
+            ((*event).to_string(), json!([{ "hooks": [hook] }]))
+        })
+        .collect();
+    json!({
+        "description": "Reports the agent's status (working, waiting for you, done) to its gridterm cell.",
+        "hooks": hooks,
+    })
 }
 
 fn write(path: &Path, value: &serde_json::Value) -> io::Result<()> {

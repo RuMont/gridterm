@@ -15,7 +15,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use terminal::colors::palette;
-use terminal::{Activity, TerminalView, TerminalViewEvent};
+use terminal::{Activity, Indicator, TerminalView, TerminalViewEvent};
 
 use crate::viewer::{FileViewer, ViewerEvent};
 
@@ -55,6 +55,7 @@ struct TerminalSnapshot {
     active: bool,
     zoomed: bool,
     activity: Activity,
+    indicator: Indicator,
 }
 
 pub struct CellView {
@@ -418,6 +419,7 @@ impl CellView {
 
     /// The busiest of the cell's terminals: a command at work, a command
     /// running quietly, or every shell at its prompt.
+    #[cfg_attr(not(feature = "e2e"), allow(dead_code))]
     pub fn activity(&self, cx: &App) -> Activity {
         let rank = |a: Activity| match a {
             Activity::Idle => 0,
@@ -428,6 +430,29 @@ impl CellView {
             .chain(self.children.iter().map(|c| c.read(cx).activity()))
             .max_by_key(|a| rank(*a))
             .unwrap_or_default()
+    }
+
+    /// What every terminal of the cell shows (the parent first).
+    fn indicators<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = Indicator> + 'a {
+        std::iter::once(self.snapshot.indicator).chain(self.children.iter().map(|c| c.read(cx).indicator()))
+    }
+
+    /// The most pressing indicator among the cell's terminals.
+    #[cfg_attr(not(feature = "e2e"), allow(dead_code))]
+    pub fn indicator(&self, cx: &App) -> Indicator {
+        self.indicators(cx).max_by_key(|i| i.rank()).unwrap_or_default()
+    }
+
+    /// The frame around the cell: someone waits for the user in it, else a
+    /// plain command runs in it. Agents at work or done do not frame it.
+    fn frame(&self, cx: &App) -> Option<CellFrame> {
+        if self.indicators(cx).any(|i| i == Indicator::NeedsYou) {
+            Some(CellFrame::NeedsYou)
+        } else if self.indicators(cx).any(Indicator::is_command) {
+            Some(CellFrame::Command)
+        } else {
+            None
+        }
     }
 
     /// Whether a terminal or one of the viewers holds focus.
@@ -487,7 +512,7 @@ impl CellView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("{id}")),
             )
-            .when(s.activity != Activity::Idle, |el| el.child(busy_dot(id, s.activity)))
+            .children(status_dot(id, s.indicator))
             // Next to the number so it survives the tab shrinking.
             .when(self.activity && !terminal_visible, |el| {
                 let b = self.activity_bounds.clone();
@@ -549,9 +574,7 @@ impl CellView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(format!("{}", t.id())),
                 )
-                .when(t.activity() != Activity::Idle, |el| {
-                    el.child(busy_dot(t.id(), t.activity()))
-                })
+                .children(status_dot(t.id(), t.indicator()))
                 .child(div().flex_none().child(t.label()))
                 .child(
                     div()
@@ -702,29 +725,46 @@ fn snapshot_of(t: &TerminalView) -> TerminalSnapshot {
         active: t.is_active(),
         zoomed: t.is_zoomed(),
         activity: t.activity(),
+        indicator: t.indicator(),
     }
 }
 
-/// A dot next to the number of a terminal running a command: it pulses
-/// while the command works (prints).
-fn busy_dot(id: u64, activity: Activity) -> AnyElement {
-    let dot = div()
-        .id(("busy", id as usize))
-        .flex_none()
-        .size(px(7.))
-        .bg(rgb(crate::theme::peach()));
-    if activity == Activity::Working {
-        dot.with_animation(
-            ("busy-pulse", id as usize),
-            Animation::new(std::time::Duration::from_millis(1400))
-                .repeat()
-                .with_easing(pulsating_between(0.3, 1.0)),
-            gpui_kit::Styled::opacity,
-        )
-        .into_any_element()
-    } else {
-        dot.into_any_element()
-    }
+/// Why a cell is framed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellFrame {
+    /// A plain command runs in it.
+    Command,
+    /// An agent (or a bell) in it waits for the user.
+    NeedsYou,
+}
+
+/// The dot next to a terminal's number. A command: orange, pulsing while it
+/// prints. An agent: mauve and pulsing while it works, green once it ended a
+/// turn nobody has seen, yellow and pulsing fast while it waits for the user.
+fn status_dot(id: u64, indicator: Indicator) -> Option<AnyElement> {
+    let p = crate::theme::tokens();
+    let (color, pulse_ms) = match indicator {
+        Indicator::None => return None,
+        Indicator::Running => (p.peach, None),
+        Indicator::Working => (p.peach, Some(1400)),
+        Indicator::AgentWorking => (p.mauve, Some(1400)),
+        Indicator::AgentDone => (p.green, None),
+        Indicator::NeedsYou => (p.yellow, Some(700)),
+    };
+    let dot = div().id(("busy", id as usize)).flex_none().size(px(7.)).bg(rgb(color));
+    Some(match pulse_ms {
+        Some(ms) => dot
+            .with_animation(
+                // Keyed by the pace too, so a change of state restarts it.
+                ("busy-pulse", id as usize * 4096 + ms as usize),
+                Animation::new(std::time::Duration::from_millis(ms))
+                    .repeat()
+                    .with_easing(pulsating_between(0.3, 1.0)),
+                gpui_kit::Styled::opacity,
+            )
+            .into_any_element(),
+        None => dot.into_any_element(),
+    })
 }
 
 fn tab_button(
@@ -753,9 +793,13 @@ impl Render for CellView {
             rgb(p.border)
         };
         // A running command frames the cell in orange, drawn over it so the
-        // terminal keeps its size (fainter when the cell is not active).
-        let running = self.activity(cx) != Activity::Idle;
-        let frame = rgba(crate::theme::peach() << 8 | if self.snapshot.active { 0xff } else { 0xa0 });
+        // terminal keeps its size (fainter when the cell is not active). An
+        // agent waiting for the user frames it in yellow, always at full
+        // strength: that is the one state that has to be noticed.
+        let frame = self.frame(cx).map(|f| match f {
+            CellFrame::Command => rgba(crate::theme::peach() << 8 | if self.snapshot.active { 0xff } else { 0xa0 }),
+            CellFrame::NeedsYou => rgba(crate::theme::yellow() << 8 | 0xff),
+        });
         let body = match self.visible_viewer() {
             Some(viewer) => viewer.clone().into_any_element(),
             None => AnyView::from(self.current_terminal().clone())
@@ -791,7 +835,7 @@ impl Render for CellView {
                     )
                     .child(body),
             )
-            .when(running, |el| {
+            .when_some(frame, |el, frame| {
                 let paints = self.frame_paints.clone();
                 el.child(
                     div().absolute().inset_0().border_2().border_color(frame).child(

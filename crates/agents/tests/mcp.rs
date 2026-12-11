@@ -198,6 +198,18 @@ fn generated_files_and_shell_environment() {
     assert_eq!(copilot["mcpServers"]["gridterm"]["type"], "local");
     assert_eq!(copilot["mcpServers"]["gridterm"]["args"], json!(["mcp"]));
     assert!(files.zsh_dir.join(".zshenv").is_file());
+    // Status hooks: every event runs `gridterm agent-event` without making
+    // the agent wait.
+    let hooks = read(&files.plugin_dir.join("hooks/hooks.json"));
+    for event in agents::status::HOOK_EVENTS {
+        let hook = &hooks["hooks"][event][0]["hooks"][0];
+        assert_eq!(hook["type"], "command", "{event}");
+        assert_eq!(
+            hook["command"], "'/Applications/gridterm.app/Contents/MacOS/gridterm' agent-event",
+            "{event}"
+        );
+        assert_eq!(hook["async"], true, "{event}");
+    }
 
     let get = |env: &[(String, String)], k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let zsh = shell_env(&files, "/bin/zsh", |k| match k {

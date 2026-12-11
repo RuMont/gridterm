@@ -2271,6 +2271,70 @@ async fn main_phase(r: &mut Runner<'_>, fx: &Fixture) {
         result
     });
 
+    case!(r, "BZ2", "Agente en la celda: su estado (trabajando, esperándote, terminado) sustituye al de proceso; ↩ responde al permiso", {
+        use terminal::{Activity, AgentState, Indicator};
+        r.key("cmd-1");
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        // What the plugin's hooks do, from a command that stays in front
+        // like an agent: `gridterm agent-event` with the event on stdin.
+        let script = format!(
+            "clear; gtev() {{ printf '{{\"hook_event_name\":\"%s\",\"tool_name\":\"%s\"}}' \"$1\" \"$2\" | '{}' agent-event }}; \
+             sleep 11 | {{ gtev UserPromptSubmit; sleep 2; gtev PermissionRequest Bash; sleep 4; gtev Stop; }}\r",
+            exe.display()
+        );
+        r.with(move |ws, _, cx| ws.terminals[0].update(cx, |t, _| t.write(script)));
+        let state = |r: &mut Runner<'_>| {
+            r.read(|ws, cx| {
+                let t = ws.terminals[0].read(cx);
+                (t.agent(), t.indicator(), t.activity(), ws.cells[0].read(cx).indicator(cx))
+            })
+        };
+        let result: Result<String, String> = async {
+            r.wait_until(4000, |ws, cx| ws.terminals[0].read(cx).indicator() == Indicator::AgentWorking)
+                .await
+                .ok_or_else(|| format!("the agent never showed as working: {:?}", state(r)))?;
+            let working = state(r);
+            ensure!(working.2 != Activity::Idle, "the command is not in front: {working:?}");
+            let paints = r.read(|ws, cx| ws.cells[0].read(cx).frame_paints.get());
+            r.next_frame().await;
+            r.next_frame().await;
+            let unframed = r.read(|ws, cx| ws.cells[0].read(cx).frame_paints.get());
+            ensure!(unframed == paints, "a working agent framed the cell like a command");
+            r.wait_until(4000, |ws, cx| ws.cells[0].read(cx).indicator(cx) == Indicator::NeedsYou)
+                .await
+                .ok_or_else(|| format!("the permission prompt never showed as waiting: {:?}", state(r)))?;
+            let waiting = state(r);
+            ensure!(waiting.0 == Some(AgentState::Waiting { reply_resumes: true }), "waiting state: {waiting:?}");
+            r.next_frame().await;
+            r.next_frame().await;
+            r.shot("BZ2-needs-you");
+            let framed = r.read(|ws, cx| ws.cells[0].read(cx).frame_paints.get());
+            ensure!(framed > paints, "a waiting agent did not frame the cell");
+            // Approving says nothing until the tool ends: the answer counts.
+            r.key("enter");
+            let answered = state(r);
+            ensure!(answered.1 == Indicator::AgentWorking, "↩ did not resume the agent: {answered:?}");
+            r.wait_until(6000, |ws, cx| matches!(ws.terminals[0].read(cx).agent(), Some(AgentState::Done | AgentState::Idle)))
+                .await
+                .ok_or_else(|| format!("the end of the turn was not shown: {:?}", state(r)))?;
+            let finished = state(r);
+            ensure!(matches!(finished.1, Indicator::AgentDone | Indicator::None), "finished: {finished:?}");
+            // The agent's process ends without a word: back to a plain shell.
+            r.wait_until(12_000, |ws, cx| {
+                let t = ws.terminals[0].read(cx);
+                t.agent().is_none() && t.indicator() == Indicator::None
+            })
+            .await
+            .ok_or_else(|| format!("the agent's state outlived its process: {:?}", state(r)))?;
+            Ok(format!("trabajando {:?} (proceso {:?}) → esperando con marco → ↩ → {:?} → libre", working.1, working.2, finished.1))
+        }
+        .await;
+        r.with(|ws, _, cx| ws.terminals[0].update(cx, |t, _| t.write("\x03")));
+        r.sleep(200).await;
+        r.with(|ws, _, cx| ws.terminals[0].update(cx, |t, _| t.write("clear\r")));
+        result
+    });
+
     case!(
         r,
         "CC1",
