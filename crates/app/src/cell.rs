@@ -48,8 +48,14 @@ pub struct FileTab {
     pub origin: TabOrigin,
 }
 
-/// Who opened a file tab. It never changes: a tab an agent opened stays
-/// the agent's to close, whatever the user does with it.
+/// A child terminal of the cell.
+struct ChildTerminal {
+    view: Entity<TerminalView>,
+    origin: TabOrigin,
+}
+
+/// Who opened a tab (a file or a child terminal). It never changes: a tab
+/// an agent opened stays the agent's, whatever the user does with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabOrigin {
     User,
@@ -62,6 +68,9 @@ pub enum TabOrigin {
 
 /// File tabs one agent may have open in its cell.
 const MAX_AGENT_TABS: usize = 10;
+
+/// Terminals one agent may have open in its cell (each is a shell).
+const MAX_AGENT_TERMINALS: usize = 4;
 
 /// What the tab bar shows for the terminal; re-rendered only when it changes.
 #[derive(Clone, PartialEq, Default)]
@@ -78,7 +87,7 @@ pub struct CellView {
     /// The parent terminal.
     terminal: Entity<TerminalView>,
     /// Child terminals, after the parent in the tab bar.
-    children: Vec<Entity<TerminalView>>,
+    children: Vec<ChildTerminal>,
     /// Terminal shown when no file is: 0 the parent, `i + 1` child `i`.
     shown_terminal: usize,
     tabs: Vec<FileTab>,
@@ -117,7 +126,8 @@ impl CellView {
             if snapshot.active != this.snapshot.active {
                 // Children look active (cursor, no dimming) with their parent.
                 let active = snapshot.active;
-                for child in this.children.clone() {
+                let children: Vec<_> = this.children.iter().map(|c| c.view.clone()).collect();
+                for child in children {
                     child.update(cx, |c, cx| c.set_active(active, cx));
                 }
             }
@@ -158,21 +168,56 @@ impl CellView {
         self.shown_terminal
             .checked_sub(1)
             .and_then(|i| self.children.get(i))
-            .unwrap_or(&self.terminal)
+            .map_or(&self.terminal, |c| &c.view)
     }
 
     /// The parent and the child terminals.
     pub fn terminals(&self) -> impl Iterator<Item = &Entity<TerminalView>> {
-        std::iter::once(&self.terminal).chain(&self.children)
+        std::iter::once(&self.terminal).chain(self.children.iter().map(|c| &c.view))
     }
 
+    /// The child terminals, in tab order.
     #[cfg_attr(not(feature = "e2e"), allow(dead_code))]
-    pub fn children(&self) -> &[Entity<TerminalView>] {
-        &self.children
+    pub fn children(&self) -> Vec<Entity<TerminalView>> {
+        self.children.iter().map(|c| c.view.clone()).collect()
     }
 
     /// Adds a child terminal and shows it.
     pub fn add_terminal(&mut self, view: Entity<TerminalView>, cx: &mut Context<Self>) {
+        self.push_child(view, TabOrigin::User, cx);
+        self.show_terminal(self.children.len(), cx);
+    }
+
+    /// Whether the agent in `terminal` may open one more terminal with
+    /// `open_terminal`. Asked before the shell is started.
+    pub fn check_agent_terminals(&self, terminal: u64) -> Result<(), String> {
+        let origin = TabOrigin::Agent { terminal };
+        if self.children.iter().filter(|c| c.origin == origin).count() >= MAX_AGENT_TERMINALS {
+            return Err(format!(
+                "this agent already has {MAX_AGENT_TERMINALS} terminals open in the cell: the user has to close \
+                 some first"
+            ));
+        }
+        Ok(())
+    }
+
+    /// `open_terminal` of the agent in `terminal`: adds a child terminal in
+    /// the background (what the cell shows does not change).
+    pub fn add_terminal_for_agent(&mut self, view: Entity<TerminalView>, terminal: u64, cx: &mut Context<Self>) {
+        self.push_child(view, TabOrigin::Agent { terminal }, cx);
+        cx.notify();
+    }
+
+    /// Who opened the terminal with this id (`None`: not a child of the cell).
+    #[cfg_attr(not(feature = "e2e"), allow(dead_code))]
+    pub fn child_origin(&self, id: u64, cx: &App) -> Option<TabOrigin> {
+        self.children
+            .iter()
+            .find(|c| c.view.read(cx).id() == id)
+            .map(|c| c.origin)
+    }
+
+    fn push_child(&mut self, view: Entity<TerminalView>, origin: TabOrigin, cx: &mut Context<Self>) {
         let active = self.snapshot.active;
         view.update(cx, |t, cx| {
             t.set_chrome(false, cx);
@@ -188,8 +233,7 @@ impl CellView {
         // The tab shows its label and folder: repaint when they change.
         let observe = cx.observe(&view, |_, _, cx| cx.notify());
         self._subscriptions.extend([sub, observe]);
-        self.children.push(view);
-        self.show_terminal(self.children.len(), cx);
+        self.children.push(ChildTerminal { view, origin });
     }
 
     /// Shows terminal `index` (0 the parent, `i + 1` child `i`).
@@ -210,7 +254,7 @@ impl CellView {
     }
 
     fn close_child(&mut self, view: &Entity<TerminalView>, cx: &mut Context<Self>) {
-        let Some(i) = self.children.iter().position(|c| c == view) else {
+        let Some(i) = self.children.iter().position(|c| &c.view == view) else {
             return;
         };
         // Dropping the view hangs up its shell.
@@ -409,6 +453,18 @@ impl CellView {
             "repo_root": repo_root.as_ref().map(|p| p.display().to_string()),
             "branch": repo_root.as_deref().and_then(git_branch),
             "running": t.running_processes(),
+            "terminals": self.terminals().enumerate().map(|(i, terminal)| {
+                let t = terminal.read(cx);
+                let origin = i.checked_sub(1).and_then(|child| self.children.get(child)).map(|c| c.origin);
+                serde_json::json!({
+                    "id": t.id(),
+                    "cwd": t.cwd().map(|p| p.display().to_string()),
+                    "running": t.running_processes(),
+                    "visible": self.visible.is_none() && self.shown_terminal == i,
+                    "this_terminal": caller == Some(t.id()),
+                    "opened_by_you": caller.is_some_and(|terminal| origin == Some(TabOrigin::Agent { terminal })),
+                })
+            }).collect::<Vec<_>>(),
             "viewing": viewing,
             "open_files": self.tabs.iter().enumerate().map(|(i, tab)| serde_json::json!({
                 "path": tab.viewer.read(cx).path().display().to_string(),
@@ -501,14 +557,14 @@ impl CellView {
             Activity::Working => 2,
         };
         std::iter::once(self.snapshot.activity)
-            .chain(self.children.iter().map(|c| c.read(cx).activity()))
+            .chain(self.children.iter().map(|c| c.view.read(cx).activity()))
             .max_by_key(|a| rank(*a))
             .unwrap_or_default()
     }
 
     /// What every terminal of the cell shows (the parent first).
     fn indicators<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = Indicator> + 'a {
-        std::iter::once(self.snapshot.indicator).chain(self.children.iter().map(|c| c.read(cx).indicator()))
+        std::iter::once(self.snapshot.indicator).chain(self.children.iter().map(|c| c.view.read(cx).indicator()))
     }
 
     /// The most pressing indicator among the cell's terminals.
@@ -618,9 +674,10 @@ impl CellView {
         let child_tabs = self.children.iter().enumerate().map(|(i, child)| {
             let visible = self.visible.is_none() && self.shown_terminal == i + 1;
             let (bg, fg) = tab_colors(visible);
-            let t = child.read(cx);
+            let t = child.view.read(cx);
             let cwd = t.cwd().map_or_default(|p| terminal::display_path(p));
-            let child = child.clone();
+            let by_agent = matches!(child.origin, TabOrigin::Agent { .. });
+            let child = child.view.clone();
             div()
                 .id(("tab-child", i))
                 .flex()
@@ -649,6 +706,16 @@ impl CellView {
                         .child(format!("{}", t.id())),
                 )
                 .children(status_dot(t.id(), t.indicator()))
+                // Opened by an agent, not by the user.
+                .when(by_agent, |el| {
+                    el.child(
+                        div()
+                            .id(("tab-child-agent", i))
+                            .flex_none()
+                            .text_color(rgb(crate::theme::mauve()))
+                            .child("✦"),
+                    )
+                })
                 .child(div().flex_none().child(t.label()))
                 .child(
                     div()

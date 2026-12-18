@@ -47,7 +47,7 @@ pub fn write_agent_files(dir: &Path, exe: &Path) -> io::Result<AgentFiles> {
     let manifest = json!({
         "name": "gridterm",
         "version": env!("CARGO_PKG_VERSION"),
-        "description": "Context of the gridterm cell this agent runs in (file shown, selection).",
+        "description": "The gridterm cell this agent runs in: file shown, selection, file and terminal tabs.",
     });
     let mcp = json!({ "mcpServers": { "gridterm": server } });
     // Claude Code plugin layout (also what omp's --plugin-dir loads).
