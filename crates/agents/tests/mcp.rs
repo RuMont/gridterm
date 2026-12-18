@@ -127,6 +127,7 @@ fn stdio_server_lists_and_calls_tools_through_the_socket() {
             "get_selection",
             "get_cell_context",
             "open_file",
+            "open_terminal",
             "show_tab",
             "close_file"
         ]
@@ -137,6 +138,16 @@ fn stdio_server_lists_and_calls_tools_through_the_socket() {
     assert_eq!(tools[2]["annotations"]["readOnlyHint"], false);
     assert_eq!(tools[2]["inputSchema"]["required"], json!(["path"]));
     assert_eq!(tools[2]["inputSchema"]["properties"]["line"]["type"], "integer");
+    // Every argument of open_terminal is optional.
+    assert_eq!(tools[3]["inputSchema"]["required"], json!([]));
+    assert_eq!(tools[3]["inputSchema"]["properties"]["command"]["type"], "string");
+    // The server tells agents to run long-lived commands there.
+    let instructions = replies[0]["result"]["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains("background processes") && instructions.contains("open_terminal"),
+        "{instructions}"
+    );
+    assert_eq!(tools[3]["annotations"]["readOnlyHint"], false);
     let opened: Value = serde_json::from_str(replies[5]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(opened, json!({ "opened": "src/a.rs", "line": 7 }));
     let text: Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();

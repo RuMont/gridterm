@@ -210,10 +210,16 @@ Agents started in a cell get gridterm's MCP tools **without any setup** (no
 - `get_selection`: the file shown in the cell and the selected lines (1-based, with
   their text).
 - `get_cell_context`: working directory, repository and branch, running processes,
-  the file shown and the open tabs.
+  the file shown, the open tabs and the cell's terminals.
 - `open_file`: opens a file as a tab of the cell, optionally at a line. It opens in
   the background, so the terminal stays in view; the tab carries a ✦.
-- `show_tab`: brings an open file, or the terminal, to the front.
+- `open_terminal`: opens another terminal as a tab of the cell, in the agent's folder
+  or in the one it names, and can start a command in it. It opens in the background
+  too and carries a ✦. Agents are told to use it instead of background processes of
+  their own for anything long-running (dev servers, watchers, log tails), so you see
+  the output and stop it yourself. From then on the terminal is yours: the agent
+  cannot type in it, read it or close it. An agent keeps at most 4 terminals open.
+- `show_tab`: brings an open file, or a terminal of the cell, to the front.
 - `close_file`: closes a tab the agent opened. Tabs you opened are out of its reach,
   and a tab the agent opened stays its own whatever you do with it (you can close
   it yourself, of course). An agent keeps at most 10 tabs open.

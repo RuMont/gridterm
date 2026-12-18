@@ -40,9 +40,10 @@ const TOOLS: &[Tool] = &[
         name: "get_cell_context",
         method: "cell",
         description: "Context of the user's gridterm cell (the terminal this agent runs in): working directory, \
-                      git repository root and branch, programs running in it, the file being viewed and the \
+                      git repository root and branch, programs running in it, the file being viewed, the \
                       file tabs open in the cell (`opened_by_you`: this agent opened the tab with open_file and \
-                      may close it).",
+                      may close it) and the cell's terminals (`this_terminal`: the one this agent runs in; \
+                      `opened_by_you`: this agent opened it with open_terminal).",
         arguments: &[],
         read_only: true,
     },
@@ -65,16 +66,47 @@ const TOOLS: &[Tool] = &[
         read_only: false,
     },
     Tool {
+        name: "open_terminal",
+        method: "open_terminal",
+        description: "Opens a new terminal (a shell of its own) as a tab of the user's gridterm cell (the \
+                      terminal this agent runs in) and, with `command`, runs a command in it. Use it instead \
+                      of a background process of your own for anything long-running (dev servers, watchers, \
+                      log tails, builds in watch mode): the user sees its output in the tab and can stop it. \
+                      The tab opens in the background: the cell keeps showing what it showed (usually this \
+                      terminal); call show_tab with the returned `tab` to bring it to the front. Once open \
+                      the terminal is the user's: this agent cannot type in it, read its output or close it. \
+                      When you need the output too, end the command with `2>&1 | tee <file>` and read the \
+                      file.",
+        arguments: &[
+            (
+                "command",
+                "string",
+                "Shell command line to run in the new terminal, typed at its prompt. Without it the shell just \
+                 waits for the user.",
+                false,
+            ),
+            (
+                "cwd",
+                "string",
+                "Directory the shell starts in; a relative path is resolved against the cell's working \
+                 directory. Default: the working directory of this agent's terminal.",
+                false,
+            ),
+        ],
+        read_only: false,
+    },
+    Tool {
         name: "show_tab",
         method: "show_tab",
-        description: "Brings a tab of the user's gridterm cell to the front: an open file, or the terminal. \
-                      While a file is shown the terminal is hidden, so the user does not see this agent's \
-                      output or prompts until the terminal is shown again: use it when the user asks to see \
-                      the file, not routinely.",
+        description: "Brings a tab of the user's gridterm cell to the front: an open file, or a terminal. \
+                      While another tab is shown this agent's terminal is hidden, so the user does not see \
+                      this agent's output or prompts until it is shown again: use it when the user asks to \
+                      see the file or the terminal, not routinely.",
         arguments: &[(
             "tab",
             "string",
-            "Path of a file open in the cell (see get_cell_context), or \"terminal\".",
+            "Path of a file open in the cell, \"terminal\" (the one this agent runs in) or \"terminal:<id>\" \
+             for another terminal of the cell (see get_cell_context).",
             true,
         )],
         read_only: false,
@@ -115,6 +147,15 @@ impl Tool {
 
 const NOT_IN_CELL: &str = "gridterm: not running inside a gridterm cell (GRIDTERM_SOCKET is not set)";
 
+/// For the model, with the tools: what the server is and when to use it.
+const INSTRUCTIONS: &str = "The gridterm cell (terminal) this agent runs in: the file the user is viewing there and \
+                            their selection, and the file and terminal tabs this agent can open for them. Do not \
+                            start long-running commands (dev servers, watchers, log tails, builds in watch mode) \
+                            as background processes of your own: run them with open_terminal and its `command` \
+                            argument, so they run in a tab of the cell where the user sees their output and can \
+                            stop them. You cannot read that terminal: when you need the output too, end the \
+                            command with `2>&1 | tee <file>` and read the file.";
+
 /// Serves MCP on `input`/`output` until `input` closes. `socket` is the
 /// app's agent socket (`$GRIDTERM_SOCKET`).
 pub fn run(input: impl BufRead, mut output: impl Write, socket: Option<PathBuf>) {
@@ -150,8 +191,7 @@ pub fn handle(line: &str, socket: Option<&std::path::Path>) -> Option<String> {
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "gridterm", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "The gridterm cell (terminal) this agent runs in: the file the user is viewing \
-                                     there and their selection, and file tabs this agent can open for them.",
+                    "instructions": INSTRUCTIONS,
                 }),
             )
         }

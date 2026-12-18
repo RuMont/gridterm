@@ -9001,6 +9001,7 @@ async fn mcp_cases(r: &mut Runner<'_>, fx: &Fixture) {
                         "get_selection",
                         "get_cell_context",
                         "open_file",
+                        "open_terminal",
                         "show_tab",
                         "close_file"
                     ],
@@ -9232,6 +9233,200 @@ async fn mcp_cases(r: &mut Runner<'_>, fx: &Fixture) {
             Ok(format!(
                 "abierta sin mostrarse; «{}»; al frente y de vuelta; cerrada",
                 foreign.1.as_str().unwrap_or_default()
+            ))
+        }
+    );
+
+    case!(
+        r,
+        "M10",
+        "open_terminal abre una terminal hija en segundo plano (✦), ejecuta su comando y show_tab terminal:<id> la trae al frente",
+        {
+            use crate::cell::TabOrigin;
+            let call = |id: u32, tool: &str, arguments: serde_json::Value| serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":arguments}});
+            let open = |id: u32| call(id, "open_terminal", serde_json::json!({}));
+            r.key("cmd-2");
+            r.next_frame().await;
+            let parent = r.read(|ws, cx| ws.terminals[1].read(cx).id());
+            let n_cells = r.n_terms();
+            let (sub, repo) = (dir.display().to_string(), fx.repo.display().to_string());
+            // What the cell shows: (terminal, file tab), and its children.
+            let state = |r: &mut Runner<'_>| {
+                r.read(|ws, cx| {
+                    let cell = ws.cells[1].read(cx);
+                    let children: Vec<_> = cell
+                        .children()
+                        .iter()
+                        .map(|t| {
+                            let id = t.read(cx).id();
+                            (id, cell.child_origin(id, cx))
+                        })
+                        .collect();
+                    (cell.current_terminal().read(cx).id(), cell.visible_tab(), children)
+                })
+            };
+            let replies = r
+                .mcp_from_cell(
+                    1,
+                    &dir,
+                    &[
+                        init.clone(),
+                        // Computed by the shell: the typed line does not contain the marker.
+                        call(
+                            2,
+                            "open_terminal",
+                            serde_json::json!({ "cwd": sub, "command": "echo OT_$((40+2))_RAN; pwd" }),
+                        ),
+                        open(3),
+                        mcp_call(4, "get_cell_context"),
+                        call(5, "open_terminal", serde_json::json!({ "cwd": "nope/missing" })),
+                    ],
+                )
+                .await?;
+            let reply = |i: usize| replies.get(i).map_or((true, serde_json::Value::Null), tool_text);
+            let (first, second, context, missing) = (reply(1), reply(2), reply(3), reply(4));
+            let a = first.1["terminal"]
+                .as_u64()
+                .ok_or(format!("open_terminal: {}", first.1))?;
+            let b = second.1["terminal"]
+                .as_u64()
+                .ok_or(format!("open_terminal: {}", second.1))?;
+            ensure!(
+                !first.0 && first.1["cwd"] == sub.as_str() && first.1["tab"] == format!("terminal:{a}"),
+                "open_terminal with cwd: {}",
+                first.1
+            );
+            ensure!(
+                !second.0 && second.1["cwd"] == repo.as_str(),
+                "open_terminal without cwd: {}",
+                second.1
+            );
+            let origin = Some(TabOrigin::Agent { terminal: parent });
+            let (shown, file, children) = state(r);
+            ensure!(children == [(a, origin), (b, origin)], "children {children:?}");
+            ensure!(
+                shown == parent && file.is_none(),
+                "open_terminal changed what the cell shows: T{shown}, file tab {file:?}"
+            );
+            ensure!(r.n_terms() == n_cells, "a grid cell was added");
+            let listed = context.1["terminals"].as_array().cloned().unwrap_or_default();
+            ensure!(
+                listed.len() == 3
+                    && listed[0]["id"] == parent
+                    && listed[0]["this_terminal"] == true
+                    && listed[0]["visible"] == true
+                    && listed[0]["opened_by_you"] == false
+                    && listed[1]["id"] == a
+                    && listed[1]["this_terminal"] == false
+                    && listed[1]["visible"] == false
+                    && listed[1]["opened_by_you"] == true,
+                "get_cell_context: {listed:?}"
+            );
+            ensure!(
+                missing.0
+                    && missing
+                        .1
+                        .as_str()
+                        .is_some_and(|e| e.contains(&repo) && e.contains("is not a directory")),
+                "relative missing directory: {}",
+                missing.1
+            );
+            // Never shown, its shell runs the command all the same, in `cwd`.
+            let ran = r
+                .wait_until(8000, move |ws, cx| {
+                    let children = ws.cells[1].read(cx).children();
+                    let text = children.first().map_or_default(|t| t.read(cx).visible_text());
+                    // A long path wraps over several rows.
+                    text.contains("OT_42_RAN") && text.replace('\n', "").contains("/fixture/mcp")
+                })
+                .await;
+            let (text_a, text_b) = r.read(|ws, cx| {
+                let children = ws.cells[1].read(cx).children();
+                let text = |i: usize| children.get(i).map_or_default(|t| t.read(cx).visible_text());
+                (text(0), text(1))
+            });
+            ensure!(ran.is_some(), "the command did not run in the hidden terminal:\n{text_a}");
+            ensure!(
+                first.1["command"] == "echo OT_$((40+2))_RAN; pwd" && second.1["command"].is_null(),
+                "command in the answers: {} / {}",
+                first.1,
+                second.1
+            );
+            ensure!(!text_b.contains("OT_42_RAN"), "the command reached another terminal:\n{text_b}");
+            // To the front.
+            let replies = r
+                .mcp_from_cell(
+                    1,
+                    &dir,
+                    &[
+                        init.clone(),
+                        call(2, "show_tab", serde_json::json!({ "tab": format!("terminal:{a}") })),
+                    ],
+                )
+                .await?;
+            let front = replies.get(1).map_or((true, serde_json::Value::Null), tool_text);
+            let shown = state(r).0;
+            r.shot("M10-agent-terminal");
+            r.with(|ws, _, cx| ws.cells[1].update(cx, |c, cx| c.show_terminal(0, cx)));
+            r.next_frame().await;
+            ensure!(
+                !front.0 && front.1["showing"] == format!("terminal:{a}") && shown == a,
+                "show_tab: {} (shown T{shown})",
+                front.1
+            );
+            // Not a terminal of the cell; and the limit (4 per agent).
+            let other = r.read(|ws, cx| ws.terminals[0].read(cx).id());
+            let replies = r
+                .mcp_from_cell(
+                    1,
+                    &dir,
+                    &[
+                        init.clone(),
+                        call(2, "show_tab", serde_json::json!({ "tab": format!("terminal:{other}") })),
+                        open(3),
+                        open(4),
+                        open(5),
+                    ],
+                )
+                .await?;
+            let reply = |i: usize| replies.get(i).map_or((true, serde_json::Value::Null), tool_text);
+            let (foreign, limit) = (reply(1), reply(4));
+            let (shown, _, children) = state(r);
+            r.with(|ws, _, cx| {
+                ws.cells[1].update(cx, |c, cx| {
+                    while !c.children().is_empty() {
+                        c.show_terminal(1, cx);
+                        c.close_visible_tab(cx);
+                    }
+                });
+            });
+            r.next_frame().await;
+            ensure!(
+                foreign.0
+                    && foreign
+                        .1
+                        .as_str()
+                        .is_some_and(|e| e.contains("is not a terminal of this cell")),
+                "showing a terminal of another cell: {}",
+                foreign.1
+            );
+            ensure!(
+                !reply(2).0 && !reply(3).0 && children.len() == 4 && shown == parent,
+                "third and fourth terminals: {children:?}, shown T{shown}"
+            );
+            ensure!(
+                limit.0 && limit.1.as_str().is_some_and(|e| e.contains("already has 4 terminals")),
+                "fifth terminal: {}",
+                limit.1
+            );
+            let (shown, _, children) = state(r);
+            ensure!(
+                children.is_empty() && shown == parent,
+                "at the end: {children:?}, shown T{shown}"
+            );
+            Ok(format!(
+                "T{a} (con comando) y T{b} abiertas sin mostrarse; T{a} al frente; «{}»",
+                limit.1.as_str().unwrap_or_default()
             ))
         }
     );

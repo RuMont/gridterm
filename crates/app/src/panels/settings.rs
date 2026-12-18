@@ -188,7 +188,7 @@ impl Render for SettingsPanel {
                     .pb_2()
                     .text_xs()
                     .text_color(rgb(theme::overlay0()))
-                    .child("Agents opened in a cell (Claude Code, omp, Copilot CLI) load gridterm's MCP tools automatically: get_selection and get_cell_context."),
+                    .child("Agents opened in a cell (Claude Code, omp, Copilot CLI) load gridterm's MCP tools automatically: they see the cell's file and selection, and open file and terminal tabs in it."),
             )
             .child(section_header("Git", None))
             .child(self.toggle("rebase", "Pull with rebase", c.git.pull_rebase, cx, |c| c.git.pull_rebase = !c.git.pull_rebase))

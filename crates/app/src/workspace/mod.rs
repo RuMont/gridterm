@@ -562,7 +562,7 @@ impl Workspace {
         let answer = match request.method.as_str() {
             "selection" => selection_json(&self.cells[i].read(cx).agent_view(cx)),
             "cell" => self.cells[i].read(cx).agent_context(Some(terminal), cx),
-            "open_file" | "show_tab" | "close_file" => self
+            "open_file" | "open_terminal" | "show_tab" | "close_file" => self
                 .agent_tab_request(i, terminal, &request.method, &request.params, window, cx)
                 .unwrap_or_else(|e| serde_json::json!({ "error": e })),
             other => serde_json::json!({ "error": format!("unknown request: {other}") }),
@@ -571,8 +571,9 @@ impl Workspace {
     }
 
     /// The tab tools of the agent in `terminal` (a terminal of cell `index`):
-    /// it opens files in the background, brings any tab of its cell to the
-    /// front and closes only what it opened.
+    /// it opens files and terminals in the background (a terminal may start
+    /// with a command), brings any tab of its cell to the front and closes
+    /// only the files it opened.
     fn agent_tab_request(
         &mut self,
         index: usize,
@@ -621,6 +622,45 @@ impl Workspace {
                 let opened = cell.update(cx, |c, cx| c.open_file_for_agent(&path, line, terminal, window, cx))?;
                 serde_json::json!({ "path": path.display().to_string(), "opened": opened, "already_open": !opened })
             }
+            "open_terminal" => {
+                let cwd = match params.get("cwd").and_then(serde_json::Value::as_str) {
+                    Some(dir) if !dir.is_empty() => {
+                        let dir = resolve(dir, cx)?;
+                        if !dir.is_dir() {
+                            return Err(format!("{} is not a directory", dir.display()));
+                        }
+                        Some(dir)
+                    }
+                    // Where the agent's shell is now, like "New terminal in cell".
+                    _ => {
+                        let own = cell.read(cx).terminals().find(|t| t.read(cx).id() == terminal).cloned();
+                        own.and_then(|t| {
+                            t.update(cx, TerminalView::refresh_process_info);
+                            t.read(cx).cwd().cloned()
+                        })
+                    }
+                };
+                let command = params
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|command| !command.is_empty());
+                cell.read(cx).check_agent_terminals(terminal)?;
+                let id = self.next_id;
+                self.next_id += 1;
+                let settings = self.terminal_settings();
+                let view = cx.new(|cx| TerminalView::new(id, cwd.clone(), settings, window, cx));
+                if let Some(command) = command {
+                    view.update(cx, |t, cx| t.run_when_ready(command.to_string(), cx));
+                }
+                cell.update(cx, |c, cx| c.add_terminal_for_agent(view, terminal, cx));
+                serde_json::json!({
+                    "terminal": id,
+                    "tab": format!("terminal:{id}"),
+                    "cwd": cwd.map(|dir| dir.display().to_string()),
+                    "command": command,
+                })
+            }
             "show_tab" => {
                 let tab = text("tab")?;
                 let shown = if tab == "terminal" {
@@ -631,6 +671,14 @@ impl Workspace {
                         .unwrap_or(0);
                     cell.update(cx, |c, cx| c.show_terminal(position, cx));
                     "terminal".to_string()
+                } else if let Some(id) = tab.strip_prefix("terminal:") {
+                    let position = id
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|id| cell.read(cx).terminals().position(|t| t.read(cx).id() == id))
+                        .ok_or_else(|| format!("{tab} is not a terminal of this cell (see get_cell_context)"))?;
+                    cell.update(cx, |c, cx| c.show_terminal(position, cx));
+                    tab.to_string()
                 } else {
                     let path = resolve(tab, cx)?;
                     let i = cell.read(cx).tab_of(&path, cx).ok_or_else(|| {
